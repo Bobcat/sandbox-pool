@@ -8,7 +8,7 @@ import pwd
 import time
 import uuid
 
-from sandbox_pool import execution, ipc
+from sandbox_pool import execution, ipc, storage
 
 
 SOCKET = Path("/run/sandbox-pool/pool.sock")
@@ -35,21 +35,20 @@ async def connected_pool():
 @asynccontextmanager
 async def job(profile: str, run: str, *, program: str | None, payload: bytes, seconds: float):
     deadline = time.monotonic() + seconds
+    source = program.encode() if program is not None else b""
     request = {
         "run_id": run, "profile": profile, "access": "local", "fairness_key": "dc2-smoke",
-        "input_size": len(payload),
+        "input_size": len(payload), "program_size": len(source), "storage": ipc.STORAGE,
     }
-    if program is not None:
-        request["program"] = program
     async with asyncio.timeout_at(deadline), connected_pool() as (reader, writer):
         request["timeout_ms"] = max(0, int((deadline - time.monotonic()) * 1000))
         await ipc.write_frame(writer, request, deadline)
         admitted = await ipc.read_frame(reader, ipc.MAX_REPLY)
-        if admitted != {"run_id": run, "status": "admitted"}:
+        if admitted != {"run_id": run, "status": "admitted", "storage": ipc.STORAGE}:
             raise RuntimeError(f"{profile} was not admitted: {admitted.get('reason', 'unexpected response')}")
-        if payload:
-            writer.write(payload)
-            await writer.drain()
+        writer.write(source)
+        writer.write(payload)
+        await writer.drain()
         yield reader
 
 
@@ -143,8 +142,16 @@ async def admin(*args: str, check: bool = True) -> tuple[int, str]:
     return process.returncode, stdout.decode().strip()
 
 
+async def staging() -> Path:
+    _, pid = await admin("/usr/bin/systemctl", "show", "-p", "MainPID", "--value", SERVICE)
+    require(pid.isdecimal() and int(pid) > 1, "running service")
+    runs = Path("/proc") / pid / "root" / storage.RUNS.relative_to("/")
+    await admin("/usr/bin/test", "-d", str(runs))
+    return runs
+
+
 async def check_removed(run: str) -> None:
-    for path in (STATE / "runs" / run, STATE / "pending" / run, CGROUP / f"run-{run}"):
+    for path in (await staging() / run, STATE / "runs" / run, STATE / "pending" / run, CGROUP / f"run-{run}"):
         await admin("/usr/bin/test", "!", "-e", str(path))
 
 
@@ -156,7 +163,7 @@ async def check_interruption(*, restart: bool) -> None:
         require(bool(before), "previous service invocation")
 
     async with job("python", run, program="import time; time.sleep(30)", payload=b"", seconds=35) as reader:
-        marker = STATE / "runs" / run / "guest-ready"
+        marker = await staging() / run / "guest-ready"
         async with asyncio.timeout(8):
             while (await admin("/usr/bin/test", "-f", str(marker), check=False))[0] != 0:
                 await asyncio.sleep(.05)

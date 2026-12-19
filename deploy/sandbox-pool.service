@@ -13,7 +13,10 @@ StateDirectory=sandbox-pool
 StateDirectoryMode=0700
 UMask=0077
 PrivateNetwork=yes
-PrivateTmp=yes
+TemporaryFileSystem=/var/tmp:rw,nosuid,nodev,noexec,noswap,size=160M,mode=1777
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,noswap,size=16M,mode=1777
+LimitCORE=0
+CoredumpFilter=0x0
 ProtectHome=yes
 ProtectSystem=strict
 Delegate=yes

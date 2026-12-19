@@ -13,12 +13,13 @@ from .profiles import PROFILES
 
 FRAME = struct.Struct("!I")
 PEER = struct.Struct("=iII")
-MAX_HEADER = 6 * 4096 + 1024
+MAX_HEADER = 1024
+STORAGE = "volatile-v1"
 MAX_REPLY = 6 * (16 * 1024 + 4 * 1024) + 2048
 MAX_PROGRAM = 4096
 MAX_TIMEOUT_MS = 300_000
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
-FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "input_size"}
+FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "input_size", "program_size", "storage"}
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ class Job:
     deadline: float
     key: str
     size: int
-    program: bytes | None
+    program_size: int
 
     @property
     def identity(self) -> tuple[int, str]:
@@ -72,23 +73,17 @@ def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     if not isinstance(name, str) or name not in PROFILES or record.get("access") != "local":
         raise ValueError("Profile or access class is unavailable")
     profile = PROFILES[name]
-    expected = FIELDS | {"program"} if profile.has_program else FIELDS
-    if record.keys() != expected or not valid_run_id(record["run_id"]):
+    if record.keys() != FIELDS or record["storage"] != STORAGE or not valid_run_id(record["run_id"]):
         raise ValueError("Invalid job header")
     key, size, timeout_ms = (record[key] for key in ("fairness_key", "input_size", "timeout_ms"))
     if (not isinstance(key, str) or not TOKEN.fullmatch(key)
             or type(size) is not int or not (0 if profile.has_program else 1) <= size <= profile.input_limit
             or type(timeout_ms) is not int or not 0 <= timeout_ms <= MAX_TIMEOUT_MS):
         raise ValueError("Invalid job metadata")
-    program = None
-    if profile.has_program:
-        source = record["program"]
-        if not isinstance(source, str) or not source.strip() or "\0" in source:
-            raise ValueError("Invalid program")
-        program = source.encode("utf-8")
-        if len(program) > MAX_PROGRAM:
-            raise ValueError("Program exceeds the byte limit")
-    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, size, program)
+    length = record["program_size"]
+    if type(length) is not int or not 0 <= length <= MAX_PROGRAM or bool(length) != profile.has_program:
+        raise ValueError("Invalid program size")
+    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, size, length)
 
 
 async def write_frame(writer: asyncio.StreamWriter, record: dict, deadline: float) -> None:
