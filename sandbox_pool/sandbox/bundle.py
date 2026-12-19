@@ -53,6 +53,11 @@ BASH_IMAGE_HASHES = {
 }
 PYTHON_LIBS_NAME = "python-libs.tar"
 PYTHON_LIBS_SHA256 = "8869e6d027e6140a771f563cb38b17a8689769d5df6735262a787a28ee3d0417"
+# Bash and awk also link against these two libraries in the pinned archive.
+BASH_ARCHIVE_LIBS = frozenset({
+    "lib/x86_64-linux-gnu/libtinfo.so.6",
+    "lib/x86_64-linux-gnu/libreadline.so.8",
+})
 
 
 def trusted_file(path: Path) -> None:
@@ -93,9 +98,12 @@ def verify_profile_assets(assets: Path) -> None:
                 raise RuntimeError(f"Pinned profile asset does not match: {name}")
 
 
-def _stage_python_libs(archive: Path, root: Path) -> None:
+def _stage_archive_libs(archive: Path, root: Path, *, only: frozenset[str] | None = None) -> None:
+    missing = set(only or ())
     with tarfile.open(archive, "r:") as tar:
         for member in tar:
+            if only is not None and member.name not in only:
+                continue
             path = PurePosixPath(member.name)
             if (member.type != tarfile.REGTYPE or path.is_absolute() or ".." in path.parts
                     or str(path) != member.name or member.name in IMAGE_HASHES or member.name in BASH_IMAGE_HASHES
@@ -106,6 +114,9 @@ def _stage_python_libs(archive: Path, root: Path) -> None:
             with tar.extractfile(member) as source, target.open("xb") as dest:
                 shutil.copyfileobj(source, dest)
             target.chmod(0o444)
+            missing.discard(member.name)
+    if missing:
+        raise RuntimeError("Missing required libraries in the pinned archive")
 
 
 def runtime_command(assets: Path, work: Path) -> list[str]:
@@ -124,11 +135,16 @@ def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
         shutil.copyfile(source, target)
         target.chmod(0o555 if name.startswith(("usr/bin/", "lib")) else 0o444)
     if profile_name == "python":
-        _stage_python_libs(assets / PYTHON_LIBS_NAME, root)
+        _stage_archive_libs(assets / PYTHON_LIBS_NAME, root)
+    if profile_name == "bash":
+        _stage_archive_libs(assets / PYTHON_LIBS_NAME, root, only=BASH_ARCHIVE_LIBS)
     if profile_name == "mp3":
         executable = root / "usr/bin/ffprobe"
         shutil.copyfile(assets / "ffprobe", executable)
         executable.chmod(0o555)
+    # CPython checks for this directory before starting every guest entry point.
+    # Minimal profiles need the directory even when they load no extensions.
+    (root / "usr/lib/python3.12/lib-dynload").mkdir(parents=True, exist_ok=True)
     for directory in ("proc", "tmp", "dev"):
         (root / directory).mkdir()
     script = root / "entrypoint.py"

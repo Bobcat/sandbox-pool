@@ -1,5 +1,8 @@
+import io
 import os
 from pathlib import Path
+import tarfile
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -7,6 +10,39 @@ from sandbox_pool.sandbox import bundle, gvisor_lifecycle, nested_runtime
 
 
 class RuntimeTests(TestCase):
+    def test_guest_images_have_the_python_platform_directory_and_only_their_required_libraries(self):
+        libs = {"lib/x86_64-linux-gnu/libtinfo.so.6", "lib/x86_64-linux-gnu/libreadline.so.8"}
+        extension = "usr/lib/python3.12/lib-dynload/fixture.so"
+        with TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            (assets / "ffprobe").write_bytes(b"fixture")
+            with tarfile.open(assets / bundle.PYTHON_LIBS_NAME, "w") as tar:
+                for name in sorted(libs | {extension}):
+                    member = tarfile.TarInfo(name)
+                    member.size = 3
+                    tar.addfile(member, io.BytesIO(b"lib"))
+            for profile in ("bash", "python", "csv", "mp3"):
+                work = assets / profile
+                root = work / "rootfs"
+                (root / "usr/bin").mkdir(parents=True)
+                with patch.object(bundle, "IMAGE_HASHES", {}), patch.object(bundle, "BASH_IMAGE_HASHES", {}):
+                    bundle.stage_bundle(assets, work, profile)
+                with self.subTest(profile=profile):
+                    for name in libs:
+                        self.assertEqual((root / name).is_file(), profile in {"bash", "python"})
+                    directory = root / "usr/lib/python3.12/lib-dynload"
+                    self.assertTrue(directory.is_dir())
+                    self.assertEqual(list(directory.iterdir()), [root / extension] if profile == "python" else [])
+
+    def test_incomplete_bash_library_set_fails_before_launch(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / bundle.PYTHON_LIBS_NAME
+            with tarfile.open(archive, "w") as tar:
+                tar.addfile(tarfile.TarInfo("lib/x86_64-linux-gnu/libtinfo.so.6"))
+            with self.assertRaisesRegex(RuntimeError, "Missing required libraries"):
+                bundle._stage_archive_libs(archive, root, only=bundle.BASH_ARCHIVE_LIBS)
+
     def test_wait_preserves_the_exit_status_even_at_old_reserved_codes(self):
         for code in (0, 40, 41):
             with self.subTest(code=code), patch.object(os, "waitpid", return_value=(123, code << 8)):

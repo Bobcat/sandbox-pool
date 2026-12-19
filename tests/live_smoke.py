@@ -79,7 +79,10 @@ async def check_profiles() -> None:
     for code in (40, 41):
         bash = await call("bash", program=f"printf 'out\\n'; printf 'err\\n' >&2; exit {code}")
         require((bash.get("exit_code"), bash.get("stdout"), bash.get("stderr")) == (code, "out\n", "err\n"),
-                f"Bash exit {code}")
+                f"Bash exit {code}, got exit={bash.get('exit_code')}, "
+                f"stdout={bash.get('stdout', '')[:120]!r}, stderr={bash.get('stderr', '')[:240]!r}")
+    awk = await call("bash", program="awk 'BEGIN { print 6 * 7 }'")
+    require((awk.get("exit_code"), awk.get("stdout"), awk.get("stderr")) == (0, "42\n", ""), "awk in Bash image")
     bash = await call("bash", program="wc -l < /input.csv", payload=CSV)
     require(bash.get("exit_code") == 0 and bash["stdout"].strip() == "3", "Bash with CSV")
     fresh = await call("bash", program="test ! -e /input.csv")
