@@ -70,22 +70,23 @@ publishes any downloads after checking ownership again.
 
 ### Deadlines
 
-OmniChat sends the tool or upload deadline in UTC Unix milliseconds. It
-keeps its original monotonic deadline and closes the socket if that
-deadline passes. The pool owns queue admission when OmniChat switches in
-phase 2.
+OmniChat sends the time left in the tool or upload budget as integer
+milliseconds in `timeout_ms` just before writing the header. It keeps its
+original monotonic deadline and closes the socket when that deadline
+passes. The pool owns queue admission when OmniChat switches in phase 2.
 
-The pool rejects expired deadlines and deadlines too far in the future
-for the profile. It converts the accepted UTC deadline to its own monotonic
-clock once on receipt. The pool caps queue wait and guest runtime separately.
+The pool adds the received duration to its own monotonic clock once.
+Queueing, upload, execution, cleanup and reply delivery share that budget.
+The first local implementation accepts at most 300 seconds in the
+header and caps queue wait and execution separately. The client deadline
+also covers the time spent sending the header.
 
 Before admitting a job, check that enough time remains for input transfer,
 startup, the profile's minimum useful runtime, cleanup and delivery of the
 result. Return `not_admitted: expired` if that time is gone. Recheck the
 budget for the remaining steps before launch. Cap execution at the smaller
 of the profile's runtime limit and the time left after reserving cleanup and
-result delivery. Across two hosts, synchronize clocks using NTP and
-account for clock skew at admission.
+result delivery.
 
 ## Scheduling and isolation
 
@@ -206,7 +207,7 @@ its matching state layout.
 ### 1. Build the pool
 
 Build one Unix socket, one bounded FIFO queue and one execution slot. Use
-the common job header and UTC deadline for all profiles. Reuse the verified
+the common job header and relative timeout for all profiles. Reuse the verified
 gVisor setup, pinned assets and teardown checks from OmniChat. Implement the
 shared Python and Bash output format and typed inspection results. Run the
 fixed calculation that prints `385` as a smoke test of the ordinary Python
@@ -222,9 +223,10 @@ window in phase 2 for tests that require dc2.
 the same socket. Verify that all four pass the common isolation checks.
 Compare the small CSV image against recorded results for the same fixtures,
 including a valid file, ragged rows, a BOM, quoted newlines, an oversized
-field, 10,001 rows, 129 columns, invalid UTF-8 and an empty file. Check that
-the fixed calculation returns `385` and that an MP3 job waits while Bash
-holds the slot.
+field, 10,001 rows, 129 columns and invalid UTF-8. Phase 2 checks the
+empty upload at the OmniChat API. Check that the fixed calculation
+returns `385`. Cover MP3 waiting behind an active code job in the local
+socket tests, and MP3 execution after cancellation in the live smoke.
 
 Test Python and Bash for failure after a print, exit codes 40 and 41, a real
 timeout and an output stop. Test a final exception after long warnings,
@@ -235,8 +237,8 @@ Test FIFO ordering, multiple chats per guest, queue bounds and active
 duplicate IDs. Cover equal keys from different clients in a unit test.
 Check peer identity, input isolation, disconnect while queued or streaming
 input, timeout, cancellation and restart recovery. Verify deadline refusal
-at admission and before launch. Simulate a wall-clock step around receipt
-with an injected clock in the test suite. Use the host clock as-is on dc2.
+at admission and before launch. Test timeout conversion with an injected
+monotonic clock.
 
 ### 2. Switch OmniChat to the pool
 
@@ -247,6 +249,12 @@ admission locks, separate MP3 connection and Bash's Python wrapper. Keep
 the per-reply lock and the tests for OmniChat's tool and upload routes.
 Keep transcription local and disabled when the Python pilot is active.
 The ASR worker still decodes the original upload outside the sandbox.
+
+Size the OmniChat deadlines for the pool's documented budget. The old
+14-second deadlines for CSV and Python leave about two seconds for setup
+and execution once the pool reserves cleanup time. Allow 25 seconds at
+execution start for the full execution window and add time for queueing
+and input transfer to the client deadline.
 
 Prepare both builds before the maintenance window. Stop OmniChat, drain
 and stop the old launcher, and confirm its job cgroups are empty. Start
