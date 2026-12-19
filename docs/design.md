@@ -40,17 +40,29 @@ On one host, the pool listens on a Unix socket. It grants access to
 configured client accounts. Linux supplies the peer credentials that each
 side verifies. One connection carries one job. The client sends a bounded
 header with its run ID, profile, deadline, scheduling key, access class
-and declared input size. The pool checks that the verified client account
-may request the class. The client streams file bytes after admission.
-Run IDs and receipts are scoped to the client account. Python, Bash, CSV
-and MP3 inspection use the same socket. A pool on a separate machine can
-use an authenticated network transport for the same jobs and results.
+and declared input size. Before queueing, the pool checks that the
+verified client account may request both the class and the profile. The
+client streams file bytes after admission. Each client generates a fresh
+random run ID per job. The pool scopes IDs to the client account and
+refuses duplicate IDs among queued or active jobs. Each job returns its
+result over its own connection. If that connection drops after or during
+admission, the client reports the error and does not retry automatically.
+Python, Bash, CSV and MP3 inspection use the same socket. A pool on a
+separate machine can use an authenticated network transport for the same
+jobs and results.
 
 Define each profile's guest entry point, arguments, pinned image, input
-mounts and resource limits together. The launcher applies the common
-gVisor isolation and cleanup checks to every profile. Bash starts directly
-in the guest with its own profile. The fixed CSV inspection script uses a
-small image with only its required runtime and dependencies.
+mounts and resource limits together. Bash starts directly in the guest
+with its own profile. The fixed CSV inspection script uses the same Python
+version as the Python image and includes only its required dependencies.
+
+Apply the same checks to every profile. The launcher verifies the pinned
+Sentry executable, subordinate UID and GID mappings, job cgroup membership
+and limits, network isolation and the read-only root. Before the workload
+starts, a fixed probe inside gVisor checks for the gVisor marker, the
+expected unprivileged UID and GID, zero effective capabilities and the
+absence of home and GPU device mounts. The probe and the workload run
+under the same sandbox restrictions. If any check fails, stop the job.
 
 OmniChat checks that each input belongs to the requesting chat. The pool
 receives bytes, and chooses the sandbox paths. OmniChat owns chat history and
@@ -72,8 +84,8 @@ startup, the profile's minimum useful runtime, cleanup and delivery of the
 result. Return `not_admitted: expired` if that time is gone. Recheck the
 budget for the remaining steps before launch. Cap execution at the smaller
 of the profile's runtime limit and the time left after reserving cleanup and
-result delivery. Release the slot after cleanup. Across two hosts,
-synchronize clocks using NTP and account for clock skew at admission.
+result delivery. Across two hosts, synchronize clocks using NTP and
+account for clock skew at admission.
 
 ## Scheduling and isolation
 
@@ -82,34 +94,36 @@ identity. OmniChat derives the key from the server-side guest ID, so all
 chats in one browser profile count as one guest. OmniChat controls the key
 and keeps it out of browser requests and model tool arguments.
 
-The pool keeps one bounded queue for all profiles with FIFO order within
-each key. It rotates between eligible keys. With two slots, a guest waiting
-for their first slot gets priority over a guest with a job already running.
-A guest can use the second slot while nobody else is waiting. Jobs finish
-or reach their limit before another job takes the slot. For example, if A
-has both slots and B arrives, B gets the first freed slot ahead of A's next
-job.
-
-Start with one queued job per key and eight total. A full queue returns
+With one slot, use one bounded FIFO queue for all profiles. Allow one
+queued job per key and eight total. A full queue returns
 `not_admitted: queue_full`. The pool watches queued connections for closure
 and bounds the time and concurrent connections used for reading headers.
-Waiting jobs hold bounded headers. The pool reserves input bytes before
-admitting a job, enforces per-profile and total byte limits during transfer,
-and discards partial input on expiry or disconnect.
+Waiting jobs hold bounded headers in memory. At admission, reserve input
+bytes and write a durable pending marker before staging or launching.
+Enforce per-profile and total byte limits during transfer and discard
+partial input on expiry or disconnect.
 
-Before connecting a second client, configure pool-side quotas per authenticated
-account for pending jobs, active slots, input bytes and receipts. Check the
-quotas before reserving capacity. Keep enough queue and slot capacity for
-existing clients under contention. Verify with a second account using many
-scheduling keys and a slow input transfer. Check that the pool rejects a
-class the account lacks permission to use.
+With two slots, consider only jobs within their applicable slot and byte
+limits. Prefer a key with fewer running jobs and break ties with the
+oldest queued job. A guest can use both slots while nobody else is waiting.
+If A has both slots and B arrives, B gets the first freed slot ahead of A's
+next job. Running jobs finish or reach their limit before another job
+takes the slot.
+
+Before connecting a second client, configure quotas per authenticated
+account for pending jobs, active slots and input bytes, plus allowed
+classes and profiles. Check permissions before queueing and quotas before
+reserving capacity. Keep enough queue and slot capacity for existing
+clients under contention. Verify with a second account using many keys and
+a slow upload. Confirm the pool refuses both an unauthorized class and an
+unauthorized profile.
 
 OmniChat keeps its per-reply attempt budget. The pool starts with one
 slot total and starts a fresh gVisor sandbox for each job. The slot stays
-occupied through cleanup. Before enabling two slots, verify the host budget
-and the worst-case combination of profile limits. The sum of those maxima,
-plus room for the launcher, must fit within the systemd unit's memory, CPU
-and process limits. For example, two Python jobs under the current per-job
+occupied through cleanup and bounded result delivery. Before enabling two
+slots, verify the host budget and the worst-case combination of profile
+limits. The sum of those maxima, plus room for the launcher, must fit within
+the systemd unit's memory, CPU and process limits. For example, two Python jobs under the current per-job
 limits could need 4 GiB, 400% CPU and 112 tasks before launcher overhead.
 The current unit allows 3 GiB, 225% CPU and 128 tasks. Set the per-job and
 unit limits together with the startup checks.
@@ -118,19 +132,23 @@ Before enabling a second slot, assign each slot a disjoint range of host
 UIDs and GIDs. Verify both jobs' mappings even when they use the same
 profile. The slot and its range can be reused after verified cleanup.
 
-Disconnect removes a queued job or cancels the running sandbox for that
-connection. A slot becomes free after the launcher reaps the process, empties
-its cgroup and removes its staging data. If cleanup cannot be confirmed,
-stop admission and restart the unit. This interrupts sibling jobs and drops
-the queue. Return a distinct restart status while connections are still
-usable. Log the restart and reconcile all run state before accepting work.
+Disconnect removes a queued job or cancels active work for that connection.
+The launcher reaps the process, empties its cgroup and removes staging
+before deleting the pending marker and sending a result. Only active jobs
+need a durable marker. If cleanup cannot be confirmed, stop admission and
+restart the unit. This interrupts sibling jobs and drops the queue. Return
+a distinct restart status while connections are still usable. Recover all
+pending jobs, cgroups and staging before accepting work.
 
 ## Output
 
-Return execution status, the actual guest exit code when available, stdout
-and stderr previews, per-stream truncation flags and a stop reason. Use
-separate guest streams and carry the exit code in the supervisor's outcome
-record. Keep launcher and runtime diagnostics on their own channel. Log
+Use one result format for Python and Bash. Return execution status, the
+actual guest exit code when available, stdout and stderr previews,
+per-stream truncation flags and a stop reason. Carry the exit code in
+the supervisor's outcome record. A nonzero exit includes both available
+previews. Report timeouts, cancellation and runtime failures independently
+of the exit code. CSV and MP3 inspection return typed results from their
+profiles. Keep launcher and runtime diagnostics on their own channel. Log
 run IDs, statuses and timings. Keep raw guest output out of operational logs.
 
 Start with a combined hard stop at 64 KiB of raw output bytes. Keep draining
@@ -147,10 +165,11 @@ Record queue wait, execution and cleanup time separately.
 
 ### Files and temporary reads
 
-Keep output files in the sandbox. The trusted supervisor ends and reaps
-all workload processes before starting a separate collector under its own
-UID. The collector gets a read-only view of the job's output directory and
-its own output channel. Workload processes never have access to that channel.
+Mount a job-private, size-limited tmpfs as the guest's output directory.
+The trusted supervisor ends and reaps all workload processes before
+starting a collector in a fresh sandbox under its own UID. The collector
+gets a read-only mount of the output directory and its own output channel.
+Workload and collector processes run without effective capabilities.
 
 The collector streams regular files and rejects links, special files and
 invalid names. Only the isolated collector opens guest-created filesystem
@@ -160,58 +179,94 @@ file size, total bytes and file count. A bad frame rejects the file output.
 
 Validate content in a fresh sandbox profile after collection. Reserve time
 for collection and validation at admission. Use the same job slot and
-deadline for both, with one sandbox active at a time. Deliver approved files
-after cleanup. OmniChat checks ownership and serves them as attachments with
-`nosniff`. It owns download access and retention.
+deadline for both, with one sandbox active at a time. Stage no output
+files on the host filesystem outside the job's tmpfs. The launcher holds
+approved bytes in memory within the per-job file byte limit until cleanup
+and delivery. Include this reservation in the host memory budget and
+release it on delivery, disconnect or expiry. A restart discards the
+buffer and recovery removes any remaining mounts and staging. OmniChat
+checks ownership and serves files as attachments with `nosniff`. It owns
+download access and retention.
 
-For longer text, return a bounded copy to the client for read-back. OmniChat
-keeps the copy in memory for the reply, with a fallback expiry if the reply
-is abandoned. The preview can mark a gap between the first and last lines.
-Output remains untrusted data. A shared Bash and Python workspace is a
-later option. It would reserve a slot for the whole reply, including the
-time between calls.
+For longer text, return a bounded copy to the client for read-back using
+the same decoding and escaping as the preview. OmniChat keeps the copy in
+memory for the reply, with a fallback expiry if the reply is abandoned.
+The preview can mark a gap between the first and last lines. Output remains
+untrusted data. A shared Bash and Python workspace is a later option. It
+would reserve a slot for the whole reply, including the time between calls.
 
 ## Implementation phases
 
 Record the rollback for each phase. If the state format changes, stop
 admission and settle jobs before backing up the idle runner state. Restore
-that state with the prior build and config for rollback. Reconcile receipts
+that state with the prior build and config for rollback. Finish recovery
 before reopening admission. Verify that the previous release starts with
 its matching state layout.
 
 ### 1. Build the pool
 
-Build one Unix socket, one bounded queue and one execution slot. Use the
-common job header and UTC deadline for all profiles. Reuse the verified
-gVisor setup, pinned assets and teardown checks from OmniChat. Keep the
-new pool's state directory separate from the existing runner's state.
-Return the guest's exit code when available. Put the fixed calculation
-that prints `385` in the test suite as a smoke test of the ordinary Python
+Build one Unix socket, one bounded FIFO queue and one execution slot. Use
+the common job header and UTC deadline for all profiles. Reuse the verified
+gVisor setup, pinned assets and teardown checks from OmniChat. Implement the
+shared Python and Bash output format and typed inspection results. Run the
+fixed calculation that prints `385` as a smoke test of the ordinary Python
 profile.
 
+Provision the pool with its own service account, subordinate UID and GID
+ranges, systemd unit, state and runtime directories, and socket. Verify the
+pool's identity and limits before it accepts jobs. On dc2, run pool jobs
+only after the old launcher has drained and stopped. Use the cutover
+window in phase 2 for tests that require dc2.
+
 **Acceptance.** Run Python, Bash, CSV inspection and MP3 inspection through
-the same socket. Verify that Bash returns its actual exit code and that
-CSV inspection runs with its minimal image. Check that the fixed calculation
-returns `385` and that an MP3 job waits while Bash holds the slot. Test A/B
-ordering, multiple chats per guest, equal keys from different clients and
-the queue bounds. Check peer identity, input isolation, disconnect while
-queued or streaming input, timeout, cancellation and restart recovery.
-Verify deadline refusal at admission and before launch. Test a wall clock
-step around receipt.
+the same socket. Verify that all four pass the common isolation checks.
+Compare the small CSV image against recorded results for the same fixtures,
+including a valid file, ragged rows, a BOM, quoted newlines, an oversized
+field, 10,001 rows, 129 columns, invalid UTF-8 and an empty file. Check that
+the fixed calculation returns `385` and that an MP3 job waits while Bash
+holds the slot.
 
-### 2. Connect OmniChat
+Test Python and Bash for failure after a print, exit codes 40 and 41, a real
+timeout and an output stop. Test a final exception after long warnings,
+multibyte text, invalid UTF-8, escaped control characters, the encoded frame
+limit and diagnostic separation. Record queue, execution and cleanup timings.
 
-Route all local sandbox jobs through the pool client. Remove the app's
-runner admission locks, separate MP3 connection and Bash's Python wrapper
-when switching over. Drain and stop the existing launcher during cutover.
-Keep its prior build, configuration and idle state for rollback.
+Test FIFO ordering, multiple chats per guest, queue bounds and active
+duplicate IDs. Cover equal keys from different clients in a unit test.
+Check peer identity, input isolation, disconnect while queued or streaming
+input, timeout, cancellation and restart recovery. Verify deadline refusal
+at admission and before launch. Simulate a wall-clock step around receipt
+with an injected clock in the test suite. Use the host clock as-is on dc2.
 
-**Acceptance.** Verify tool calls, CSV uploads and MP3 uploads through
-OmniChat. Check that queue overflow and restart produce clear errors.
-Exercise rollback with the pool stopped and verify that the previous
-launcher starts with its own state. After parity is confirmed, retire the
-old launcher, both of its sockets and its runner-only tests in a separate
-PR.
+### 2. Switch OmniChat to the pool
+
+In the same OmniChat change, route all sandbox jobs through the pool client
+and remove `runner/`, its service files and runner-only tests that now
+live in Sandbox Pool. Remove the old client protocol, client-wide runner
+admission locks, separate MP3 connection and Bash's Python wrapper. Keep
+the per-reply lock and the tests for OmniChat's tool and upload routes.
+Keep transcription local and disabled when the Python pilot is active.
+The ASR worker still decodes the original upload outside the sandbox.
+
+Prepare both builds before the maintenance window. Stop OmniChat, drain
+and stop the old launcher, and confirm its job cgroups are empty. Start
+the pool, run the dc2 acceptance checks, then start the updated OmniChat.
+A short outage is expected. Disable the old launcher before bringing the
+app back. Keep the previous launcher build, config and idle state with the
+matching OmniChat revision and config for manual rollback. To roll back,
+stop OmniChat and the pool, confirm pool cleanup, then restore and start
+the previous pair.
+
+**Acceptance.** Verify CSV upload inspection, Python, Bash, Python with a
+selected CSV and `create_csv` in OmniChat. Verify that CSV generation and
+inspection share one deadline and that Bash stderr and nonzero exit codes
+reach the model. Test MP3 uploads on a local instance with transcription
+enabled and check that the Python pilot still disables that route. Check
+clear errors for queue overflow and restart. Exercise rollback and send a
+tool call and CSV upload through the restored pair. Test an MP3 upload
+after rollback where transcription is enabled. The rollback window ends
+when the new app and pool pass these checks. Then retire the old launcher
+and its sockets on dc2. The rollback build and state can be removed then.
 
 If a second slot is needed, measure two jobs beside the loaded models on
 dc2 and verify the aggregate limits and startup checks. Run two Python
@@ -220,18 +275,7 @@ isolation. Cancel one job and check that the other can finish. Exercise
 cleanup failure with a sibling active and restart with jobs waiting before
 enabling two slots in normal use.
 
-### 3. Return structured output
-
-Extend the job result with bounded stdout and stderr, partial output on
-failure and truncation status. Record queue, execution and cleanup timings.
-
-**Acceptance.** Test failure after a print, exit codes 40 and 41 and
-stopped execution. Check that a final exception survives warnings above
-the stderr preview limit. Check the byte caps with multibyte text, invalid
-UTF-8 and escaped control characters and verify that the client accepts the
-encoded frame. Check stream separation and journal output.
-
-### 4. Add file output and temporary reads
+### 3. Add file output and temporary reads
 
 Let approved tool jobs return files through the pool. Add bounded read-back
 of longer output when a task needs it. Keep chat download authorization in
@@ -239,23 +283,25 @@ OmniChat.
 
 **Acceptance.** Test file isolation across chats and guests. Verify that
 collection waits for workload teardown when a workload process is still
-alive. Verify the launcher rejects malformed frames, including invalid
-names, and test files beyond type, byte or count limits. Check validation within the
-original deadline, publication after cleanup and attachment headers.
-Exercise expiry, cancellation and restart during publication.
+alive. Confirm that workload and collector processes have zero effective
+capabilities. Verify the launcher rejects malformed frames, including
+invalid names, and test files beyond type, byte or count limits. Check
+validation within the original deadline, publication after cleanup and
+attachment headers. Exercise expiry, cancellation and restart before
+delivery. Verify that output mounts and pending bytes are cleared.
 
-### 5. Prepare public use
+### 4. Prepare public use
 
 Keep execution and uploads local until the public rollout passes its own
 security review. For a two-slot pool, allow public jobs to occupy at most
 one slot. Keep the public queue cap below the total queue cap. The trusted
 client requests the local or public class within its pool-side permissions.
-Give each class its own receipt quota. Define how a temporary chat handles
-uploads, generated files and text derived from them.
+Define how a temporary chat handles uploads, generated files and text
+derived from them.
 
-**Acceptance.** Flood the public queue with new guest IDs and exhaust its
-receipt budget. Verify that local work can still queue and start. Check
-what survives a closed tab, an expired session and an interrupted upload.
+**Acceptance.** Fill the public queue with jobs from new guest IDs. Verify
+that local work can still queue and start. Check what survives a closed
+tab, an expired session and an interrupted upload.
 Verify the entire storage path if the public profile promises that upload
 bytes stay off host disks.
 
