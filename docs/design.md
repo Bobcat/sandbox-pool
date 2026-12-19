@@ -23,14 +23,16 @@ flowchart LR
 On one host, the pool listens on a Unix socket. It grants access to
 configured client accounts. Linux supplies the peer credentials that each
 side verifies. One connection carries one job. The client sends a bounded
-header with its run ID, profile, deadline, scheduling key, access class
-and declared input size. Before queueing, the pool checks that the
-verified client account may request both the class and the profile. The
-client streams file bytes after admission. Each client generates a fresh
-random run ID per job. The pool scopes IDs to the client account and
-refuses duplicate IDs among queued or active jobs. Each job returns its
-result over its own connection. If that connection drops after or during
-admission, the client reports the error and does not retry automatically.
+header with its run ID, profile, deadline, scheduling key, access class,
+required storage, program length and input length. Before queueing,
+the pool checks that the verified client account may request both the
+class and the profile. The client sends code followed by file bytes only
+after the pool confirms volatile staging for this job on the same socket.
+Each client generates a fresh random run ID per job. The pool scopes IDs
+to the client account and refuses duplicate IDs among queued or active
+jobs. Each job returns its result over its own connection. If the socket
+closes during or after admission, the client reports the error and does
+not retry automatically.
 Python, Bash, CSV and MP3 inspection use the same socket. A pool on a
 separate machine can use an authenticated network transport for the same
 jobs and results.
@@ -83,10 +85,12 @@ With one slot, use one bounded FIFO queue for all profiles. Allow one
 queued job per key and eight total. A full queue returns
 `not_admitted: queue_full`. The pool watches queued connections for closure
 and bounds the time and concurrent connections used for reading headers.
-Waiting jobs hold bounded headers in memory. At admission, reserve input
-bytes and write a durable pending marker before staging or launching.
-Enforce per-profile and total byte limits during transfer and discard
-partial input on expiry or disconnect.
+Waiting jobs hold bounded headers in memory. Write an empty durable
+pending marker before creating the job directory. Verify the private
+tmpfs mounts and available space for both payloads before confirming
+[admission](local-pool.md#local-socket-contract). Enforce per-profile
+and total byte limits during transfer and discard partial input on expiry
+or disconnect.
 
 With two slots, consider only jobs within their applicable slot and byte
 limits. Prefer a key with fewer running jobs and break ties with the

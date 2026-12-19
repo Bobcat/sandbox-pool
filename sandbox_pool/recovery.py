@@ -8,6 +8,7 @@ import shutil
 import stat
 import time
 
+from . import storage
 from .ipc import valid_run_id
 
 
@@ -128,7 +129,7 @@ def settle_run(state: Path, unit: Path, run_id: str, *, seconds: float = _RECOVE
     if not valid_run_id(run_id):
         raise ValueError("Invalid run ID")
     group = unit / f"{_RUN_PREFIX}{run_id}"
-    work = state / "runs" / run_id
+    work = storage.RUNS / run_id
     _settle(state, run_id, group if group.exists() else None, work if work.exists() else None,
             time.monotonic() + seconds)
 
@@ -136,7 +137,12 @@ def settle_run(state: Path, unit: Path, run_id: str, *, seconds: float = _RECOVE
 def recover(state: Path, unit: Path) -> None:
     """Reconcile pending jobs before opening the socket, under the state lock."""
     deadline = time.monotonic() + _RECOVERY_SECONDS
-    runs_dir, pending_dir = state / "runs", state / "pending"
+    legacy = state / "runs"
+    if legacy.is_symlink() or legacy.exists():
+        require_private_directory(legacy)
+        if any(legacy.iterdir()):
+            raise RuntimeError("Recover persistent staging before upgrading Sandbox Pool")
+    runs_dir, pending_dir = storage.RUNS, state / "pending"
     for directory in (runs_dir, pending_dir):
         directory.mkdir(mode=0o700, exist_ok=True)
         require_private_directory(directory)

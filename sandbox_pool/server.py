@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 import time
 
-from . import execution, ipc, recovery
+from . import execution, ipc, recovery, storage
 from .sandbox.nested_runtime import SetupPhase
 
 
@@ -129,10 +129,17 @@ class Pool:
         await ipc.write_frame(writer, {"run_id": job.run_id, **record}, deadline)
 
     async def _transfer(self, reader: asyncio.StreamReader, job: ipc.Job, work: Path) -> None:
-        if not job.size:
-            return
         deadline = min(job.deadline - MIN_REMAINING, time.monotonic() + UPLOAD_SECONDS)
         async with asyncio.timeout_at(deadline):
+            if job.program_size:
+                program = await reader.readexactly(job.program_size)
+                if b"\0" in program or not program.decode("utf-8").strip():
+                    raise ValueError("Invalid program")
+                with (work / "program").open("xb") as target:
+                    target.write(program)
+                (work / "program").chmod(0o444)
+            if not job.size:
+                return
             with (work / "input").open("xb") as target:
                 remaining = job.size
                 while remaining:
@@ -147,22 +154,30 @@ class Pool:
             await self._send(writer, job, status="not_admitted", reason="expired")
             return
 
-        storage = os.statvfs(self.state)
-        if job.size > storage.f_bavail * storage.f_frsize:
-            await self._send(writer, job, status="not_admitted", reason="input_capacity")
-            return
-
         recovery.reserve(self.state, job.run_id)
         started = time.monotonic()
         execution_started = None
         result = None
         phase = None
-        work = self.state / "runs" / job.run_id
+        work = storage.RUNS / job.run_id
         try:
+            recovery.require_private_directory(storage.RUNS)
             work.mkdir(mode=0o700)
-            await self._send(writer, job, status="admitted")
+            storage.verify(work)
+            fs = os.statvfs(work)
+            needed = sum((size + fs.f_frsize - 1) // fs.f_frsize for size in (job.program_size, job.size))
+            if needed > fs.f_bavail:
+                result = {"status": "not_admitted", "reason": "input_capacity"}
+            elif job.deadline - time.monotonic() < MIN_REMAINING:
+                result = {"status": "not_admitted", "reason": "expired"}
+            if result is not None:
+                await self._send(writer, job, **result)
+                return
+            await self._send(writer, job, status="admitted", storage=ipc.STORAGE)
             try:
                 await self._transfer(reader, job, work)
+            except ValueError:
+                result = {"status": "not_admitted", "reason": "invalid"}
             except TimeoutError:
                 result = {"status": "not_admitted", "reason": "expired"}
             else:
@@ -193,7 +208,10 @@ class Pool:
             except Exception as exc:
                 raise CleanupFailed("Job cleanup could not be verified") from exc
             run_ms = int(1000 * (execution_ended - execution_started)) if execution_started is not None else 0
-            print(f"job={job.run_id} profile={job.profile} status={(result or {}).get('status', 'no_result')}"
+            outcome = f"status={(result or {}).get('status', 'no_result')}"
+            if result and result["status"] == "not_admitted":
+                outcome += f" reason={result['reason']}"
+            print(f"job={job.run_id} profile={job.profile} {outcome}"
                   f" queue_ms={int(1000 * (started - queued_at))} execution_ms={run_ms}"
                   f" cleanup_ms={int(1000 * (time.monotonic() - execution_ended))}"
                   + (f" phase={phase}" if phase else ""), flush=True)

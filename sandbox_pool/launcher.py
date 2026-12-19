@@ -9,7 +9,7 @@ import socket
 import sys
 import time
 
-from . import execution, ipc, recovery, socket_access
+from . import execution, ipc, recovery, socket_access, storage
 from .profiles import PROFILES
 from .sandbox import bundle, gvisor_lifecycle, nested_runtime
 from .server import Pool
@@ -47,7 +47,7 @@ def _child(mode: str, run_id: str, profile: str, deadline_arg: str, assets: Path
              and math.isfinite(deadline) and 0 < deadline <= time.monotonic() + execution.RUN_SECONDS,
              "Invalid job supervisor arguments")
     runner = pwd.getpwnam(ACCOUNT)
-    work = STATE / "runs" / run_id
+    work = storage.RUNS / run_id
     group = UNIT / f"run-{run_id}"
     recovery.require_private_directory(work)
     gvisor_lifecycle._check_limits(group, PROFILES[profile].limits)
@@ -76,7 +76,7 @@ def _child(mode: str, run_id: str, profile: str, deadline_arg: str, assets: Path
         code = nested_runtime.run(
             assets, group, run_id, work, profile, deadline,
             os.environ["SANDBOX_POOL_LAUNCHER_MOUNT_NS"], os.environ["SANDBOX_POOL_LAUNCHER_PID_NS"],
-            (STATE, STATE / "pending", work), check_cancelled, lambda phase: _record_phase(work, phase),
+            (STATE, STATE / "pending", storage.RUNS, work), check_cancelled, lambda phase: _record_phase(work, phase),
         )
     except gvisor_lifecycle.GuestDeadline:
         (work / "deadline").touch(exist_ok=False)
@@ -87,7 +87,7 @@ def _child(mode: str, run_id: str, profile: str, deadline_arg: str, assets: Path
 
 async def _serve(assets: Path, app_uid: int) -> None:
     def execute(job: ipc.Job, cancelled) -> dict:
-        return execution.execute(assets, STATE, UNIT, job, app_uid, cancelled)
+        return execution.execute(assets, UNIT, job, app_uid, cancelled)
 
     def settle(job: ipc.Job) -> None:
         recovery.settle_run(STATE, UNIT, job.run_id, seconds=execution.CGROUP_CLEANUP_SECONDS)
@@ -123,6 +123,7 @@ def main() -> None:
              and {name for _, name in socket.if_nameindex()} == {"lo"}, "Launcher requires a private network namespace")
     os.umask(0o077)
     with recovery.locked_state(STATE):
+        storage.verify(storage.RUNS.parent)
         recovery.recover(STATE, UNIT)
         (UNIT / "cgroup.subtree_control").write_text("+cpu +memory +pids\n")
         _require({"cpu", "memory", "pids"} <= set((UNIT / "cgroup.subtree_control").read_text().split()),

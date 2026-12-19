@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+from . import storage
 from .ipc import Job
 from .profiles import PROFILES, csv, mp3
 
@@ -124,18 +125,14 @@ def _outcome(work: Path, group: Path, returncode: int) -> tuple[int | None, str 
     return None, "runtime_failed"
 
 
-def execute(assets: Path, state: Path, unit: Path, job: Job, app_uid: int,
+def execute(assets: Path, unit: Path, job: Job, app_uid: int,
             cancelled: threading.Event) -> dict:
-    work = state / "runs" / job.run_id
+    work = storage.RUNS / job.run_id
     deadline = min(time.monotonic() + RUN_SECONDS, job.deadline - CLEANUP_SECONDS - DELIVERY_SECONDS)
     if deadline - time.monotonic() < MIN_RUN_SECONDS:
         return {"status": "not_admitted", "reason": "expired"}
     if cancelled.is_set():
         return {"status": "not_admitted", "reason": "cancelled"}
-    if job.program is not None:
-        program = work / "program"
-        program.write_bytes(job.program)
-        program.chmod(0o444)
     group = unit / f"run-{job.run_id}"
     group.mkdir()
     for controller, value in PROFILES[job.profile].limits.items():
