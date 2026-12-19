@@ -214,7 +214,14 @@ class Pool:
                 return
             async with asyncio.timeout(HEADER_SECONDS):
                 header = await ipc.read_frame(reader, ipc.MAX_HEADER)
+            try:
                 job = ipc.parse_job(header, self.app_uid)
+            except ValueError:
+                run_id = header.get("run_id")
+                if ipc.valid_run_id(run_id):
+                    await ipc.write_frame(writer, {"run_id": run_id, "status": "not_admitted", "reason": "invalid"},
+                                          time.monotonic() + execution.DELIVERY_SECONDS)
+                return
 
             queued_at = time.monotonic()
             reason = await self._wait_turn(job, reader)

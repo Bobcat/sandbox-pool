@@ -34,28 +34,65 @@ OmniChat build. Capture the host network namespace marker with
 The launcher checks the ownership and hashes before binding the socket.
 
 On dc2, stop the old launcher and verify its jobs are gone before starting
-the pool. From the configured app account, run the fixed workloads with
-`python3 -B -m tests.live_smoke`. This checks the actual guest results,
-including Bash stderr and nonzero exit codes. The automated socket tests
-use a test executor. They can run while the old service is active.
+the pool. Keep OmniChat stopped during the smoke tests. From the configured
+app account, run both suites before connecting OmniChat.
+
+```bash
+python3 -B -m tests.live_smoke
+sudo -v
+python3 -B -m tests.live_smoke --lifecycle
+```
+
+The first suite checks real guest results, including the combined output
+cap, partial output on a guest exception and a 1 MiB CSV with a 26-second
+budget on the idle pool. Record `execution_ms` for that CSV. Runtime
+components share the guest's stderr pipe in phase 1. The Bash exit and
+Python timeout cases require that only the expected guest stderr is
+returned. Setup failures, host signals and cgroup memory kills return
+only a failure reason. A separate runtime diagnostics channel remains
+an open item.
+
+The second suite checks disconnect cleanup, restarts the service by
+killing its main process during a verified guest run, and checks the
+job's cgroup memory limit. It verifies removal of the cgroup, staging and
+pending marker. Check the service journal for `job=<id> recovered`
+followed by `Sandbox Pool ready` after the forced crash. Record
+`cleanup_ms` for the output stop, timeout and memory-limit cases before
+adjusting the ten-second cgroup cleanup allowance. The local socket tests
+verify that MP3 queues behind an active code job. Those tests can run
+with the old launcher active.
 
 ## Local socket contract
 
 Connect to `/run/sandbox-pool/pool.sock`. Both sides check the peer UID.
 Frames carry a four-byte network-order length followed by a UTF-8 JSON
 object. Each connection carries one job. Send a random 32-character
-lowercase hex `run_id`, a `profile`, `deadline_utc_ms` in Unix milliseconds,
+lowercase hex `run_id`, a `profile`, `timeout_ms` from 0 to 300,000,
 a `fairness_key`, `access` set to `local` and an `input_size` in bytes.
 Add a `program` string for the `python` or `bash` profile. Both accept
 an optional CSV input. The `csv` and `mp3` inspection profiles require a
-file and use their fixed entry points. The client keeps its own monotonic
-deadline.
+file and use their fixed entry points. Send the remaining time just
+before writing the header. The pool starts that budget on receipt.
+The client closes the connection when its own monotonic deadline passes.
+
+Allow 25,000 ms at execution start to give a job the full 13 seconds
+for sandbox setup and execution, 11 seconds for stopping and cleanup,
+and 1 second for reply delivery. Add the expected queue and input
+transfer time when setting the client deadline. For example, a client
+that allows the full 20-second queue wait needs 45 seconds plus time to
+transfer the input. If less than 13,000 ms remain at admission, the
+pool replies with `not_admitted: expired`. That threshold covers 11
+seconds for stopping and cleanup, 1 second for delivery and at least
+1 second for setup and execution.
 
 Wait for the `admitted` status before sending exactly `input_size` raw bytes.
 A `not_admitted` reply carries a reason such as `expired` or `queue_full`.
+Invalid jobs with a valid `run_id` receive `not_admitted: invalid`.
 The final frame arrives after cleanup and includes the same run ID. Python
 and Bash return bounded stdout and stderr, truncation flags, the exit code
-when available and a stop reason. CSV inspection returns row and column
-counts. MP3 inspection returns the duration in milliseconds. Close the
-socket to cancel a job. Each request uses a fresh ID. A lost connection
-after admission is reported to the caller.
+when available and a stop reason. A host signal or cgroup memory kill
+returns a failed result with reason `killed` or `memory_limit`. These
+results carry no output or guest exit code. CSV inspection returns row
+and column counts. MP3 inspection returns the duration in milliseconds.
+Close the socket to cancel a job. Each request uses a fresh ID. A lost
+connection after admission is reported to the caller.

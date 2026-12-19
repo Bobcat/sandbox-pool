@@ -90,7 +90,7 @@ async def _serve(assets: Path, app_uid: int) -> None:
         return execution.execute(assets, STATE, UNIT, job, app_uid, cancelled)
 
     def settle(job: ipc.Job) -> None:
-        recovery.settle_run(STATE, UNIT, job.run_id, seconds=execution.CLEANUP_SECONDS - 1)
+        recovery.settle_run(STATE, UNIT, job.run_id, seconds=execution.CGROUP_CLEANUP_SECONDS)
 
     pool = Pool(STATE, app_uid, execute, settle)
     with socket_access.listen(RUNTIME, app_uid) as listener:

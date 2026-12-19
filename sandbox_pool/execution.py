@@ -1,6 +1,7 @@
 """Bound execution and capture the outcome of the trusted job supervisor."""
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 import select
 import subprocess
@@ -15,7 +16,8 @@ STDOUT_BYTES = 16 * 1024
 STDERR_BYTES = 4 * 1024
 OUTPUT_BYTES = 64 * 1024
 RUN_SECONDS = 13
-CLEANUP_SECONDS = 4
+CGROUP_CLEANUP_SECONDS = 10
+CLEANUP_SECONDS = CGROUP_CLEANUP_SECONDS + 1
 DELIVERY_SECONDS = 1
 MIN_RUN_SECONDS = 1
 GAP = b"\n[... stderr shortened ...]\n"
@@ -43,6 +45,9 @@ def _preview(raw: bytes, limit: int, *, keep_tail: bool = False) -> tuple[str, b
 
 def result_for(profile: str, streams: tuple[bytes, bytes], code: int | None,
                stop: str | None, overflow_stream: int | None = None) -> dict:
+    if stop in {"runtime_failed", "killed", "memory_limit"}:
+        # Host failures can leave runtime diagnostics in the guest pipes.
+        return {"status": "failed", "reason": stop}
     stdout, stderr = streams
     if not stdout.startswith(b"ready\n"):
         return {"status": "failed", "reason": stop or "runtime_failed"}
@@ -66,11 +71,12 @@ def result_for(profile: str, streams: tuple[bytes, bytes], code: int | None,
     }
 
 
-def _watch(process: subprocess.Popen, deadline: float, cancelled: threading.Event
+def _watch(process: subprocess.Popen, deadline: float, cancelled: threading.Event, on_ready: Callable[[], None]
            ) -> tuple[tuple[bytes, bytes], str | None, int | None]:
     assert process.stdout is not None and process.stderr is not None
     streams = (bytearray(), bytearray())
     fds = {process.stdout.fileno(): 0, process.stderr.fileno(): 1}
+    guest_ready = False
     while True:
         stop = None
         if cancelled.is_set():
@@ -91,17 +97,28 @@ def _watch(process: subprocess.Popen, deadline: float, cancelled: threading.Even
                 del fds[fd]
                 continue
             streams[index].extend(chunk[:remaining])
+            # The fixed guest probe emits this before it runs the workload.
+            if not guest_ready and streams[0].startswith(b"ready\n"):
+                guest_ready = True
+                on_ready()
             if len(chunk) > remaining:
                 return (bytes(streams[0]), bytes(streams[1])), "output_limit", index
 
 
-def _outcome(work: Path, process: subprocess.Popen) -> tuple[int | None, str | None]:
-    if process.returncode == 0:
+def _outcome(work: Path, group: Path, returncode: int) -> tuple[int | None, str | None]:
+    events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+    if int(events["oom_kill"]) > 0:
+        return None, "memory_limit"
+    if returncode == 0:
         with (work / "outcome").open("rb") as result:
             code = int(result.read(12))
         if not -127 <= code <= 255:
             raise RuntimeError("Invalid trusted runtime exit code")
+        if code < 0:
+            return None, "killed"
         return code, None
+    if returncode < 0:
+        return None, "killed"
     if (work / "deadline").is_file():
         return None, "deadline"
     return None, "runtime_failed"
@@ -131,13 +148,11 @@ def execute(assets: Path, state: Path, unit: Path, job: Job, app_uid: int,
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, env=env)
     try:
-        streams, stop, overflow = _watch(process, deadline, cancelled)
+        streams, stop, overflow = _watch(process, deadline, cancelled, (work / "guest-ready").touch)
         code = None
         if stop is None:
-            code, stop = _outcome(work, process)
-            if stop == "runtime_failed":
-                # Runtime diagnostics are private even if setup reached the guest probe.
-                return {"status": "failed", "reason": stop}
+            assert process.returncode is not None
+            code, stop = _outcome(work, group, process.returncode)
         return result_for(job.profile, streams, code, stop, overflow)
     finally:
         if process.poll() is None:

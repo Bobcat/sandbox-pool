@@ -153,3 +153,4 @@ def recover(state: Path, unit: Path) -> None:
         if run_id not in pending:
             reserve(state, run_id)
         _settle(state, run_id, groups.get(run_id), runs.get(run_id), deadline)
+        print(f"job={run_id} recovered", flush=True)

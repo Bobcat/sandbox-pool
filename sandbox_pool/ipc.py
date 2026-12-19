@@ -16,9 +16,9 @@ PEER = struct.Struct("=iII")
 MAX_HEADER = 6 * 4096 + 1024
 MAX_REPLY = 6 * (16 * 1024 + 4 * 1024) + 2048
 MAX_PROGRAM = 4096
-MAX_DEADLINE_S = 300
+MAX_TIMEOUT_MS = 300_000
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
-FIELDS = {"run_id", "profile", "deadline_utc_ms", "fairness_key", "access", "input_size"}
+FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "input_size"}
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,8 @@ async def read_frame(reader: asyncio.StreamReader, limit: int) -> dict:
     return record
 
 
-def parse_job(record: dict, uid: int, *, wall_clock=time.time, clock=time.monotonic) -> Job:
+def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
+    received_at = clock()
     name = record.get("profile")
     if not isinstance(name, str) or name not in PROFILES or record.get("access") != "local":
         raise ValueError("Profile or access class is unavailable")
@@ -74,14 +75,11 @@ def parse_job(record: dict, uid: int, *, wall_clock=time.time, clock=time.monoto
     expected = FIELDS | {"program"} if profile.has_program else FIELDS
     if record.keys() != expected or not valid_run_id(record["run_id"]):
         raise ValueError("Invalid job header")
-    key, size, deadline_ms = (record[key] for key in ("fairness_key", "input_size", "deadline_utc_ms"))
+    key, size, timeout_ms = (record[key] for key in ("fairness_key", "input_size", "timeout_ms"))
     if (not isinstance(key, str) or not TOKEN.fullmatch(key)
             or type(size) is not int or not (0 if profile.has_program else 1) <= size <= profile.input_limit
-            or type(deadline_ms) is not int or not 0 < deadline_ms < 2**53):
+            or type(timeout_ms) is not int or not 0 <= timeout_ms <= MAX_TIMEOUT_MS):
         raise ValueError("Invalid job metadata")
-    remaining = deadline_ms / 1000 - wall_clock()
-    if remaining > MAX_DEADLINE_S:
-        raise ValueError("Deadline exceeds the local pool limit")
     program = None
     if profile.has_program:
         source = record["program"]
@@ -90,7 +88,7 @@ def parse_job(record: dict, uid: int, *, wall_clock=time.time, clock=time.monoto
         program = source.encode("utf-8")
         if len(program) > MAX_PROGRAM:
             raise ValueError("Program exceeds the byte limit")
-    return Job(uid, record["run_id"], name, clock() + remaining, key, size, program)
+    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, size, program)
 
 
 async def write_frame(writer: asyncio.StreamWriter, record: dict, deadline: float) -> None:

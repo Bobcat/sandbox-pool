@@ -3,22 +3,25 @@ from collections import deque
 import contextlib
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import AsyncMock, Mock
 import uuid
 
-from sandbox_pool import execution, ipc, recovery
+from sandbox_pool import execution, ipc, recovery, server
 from sandbox_pool.profiles import csv, mp3
 from sandbox_pool.server import Pool
 
 
-def header(key="guest", profile="bash", *, source="printf ok", size=0, seconds=15):
+def header(key="guest", profile="bash", *, source="printf ok", size=0, timeout_ms=30_000):
     body = {
         "run_id": uuid.uuid4().hex,
         "profile": profile,
-        "deadline_utc_ms": int((time.time() + seconds) * 1000),
+        "timeout_ms": timeout_ms,
         "fairness_key": key,
         "access": "local",
         "input_size": size,
@@ -30,20 +33,25 @@ def header(key="guest", profile="bash", *, source="printf ok", size=0, seconds=1
 
 class ContractTests(unittest.TestCase):
     def test_deadline_is_converted_to_monotonic_at_receipt(self):
-        record = header()
-        record["deadline_utc_ms"] = 120_000
-        job = ipc.parse_job(record, 1000, wall_clock=lambda: 100, clock=lambda: 50)
-        self.assertEqual(job.deadline, 70)
-        earlier = ipc.parse_job(record, 1000, wall_clock=lambda: 130, clock=lambda: 50)
-        self.assertEqual(earlier.deadline, 40)
-        self.assertEqual(job.deadline, 70)
+        clock = Mock(return_value=50)
+        job = ipc.parse_job(header(timeout_ms=20_500), 1000, clock=clock)
+        self.assertEqual(job.deadline, 70.5)
+        clock.assert_called_once_with()
+        self.assertEqual(ipc.parse_job(header(timeout_ms=0), 1000, clock=clock).deadline, 50)
 
     def test_only_local_fixed_profiles_and_bounded_input_are_accepted(self):
+        old_header = header()
+        del old_header["timeout_ms"]
+        old_header["deadline_utc_ms"] = 1_000_000_000
         cases = [
             header(profile="mp3", source=None, size=0),
             header(profile="csv", source=None, size=csv.MAX_BYTES + 1),
             header(profile="python", source="é" * 2049),
             header(profile="bash", size=True),
+            header(timeout_ms=True),
+            header(timeout_ms=-1),
+            header(timeout_ms=ipc.MAX_TIMEOUT_MS + 1),
+            old_header,
             {**header(), "access": "public"},
             {**header(), "run_id": "../anything"},
             {**header(), "mount": "/home"},
@@ -75,6 +83,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(execution.result_for("python", (b"unverified", b"private"), None, None),
                          {"status": "failed", "reason": "runtime_failed"})
 
+    def test_host_failures_do_not_return_captured_output(self):
+        for reason in ("runtime_failed", "killed", "memory_limit"):
+            result = execution.result_for("python", (b"ready\npartial", b"runtime diagnostic"), None, reason)
+            self.assertEqual(result, {"status": "failed", "reason": reason})
+
     def test_output_limits_are_measured_after_normalization_and_keep_stderr_tail(self):
         result = execution.result_for(
             "python", (b"ready\n" + b"\xff\x1b" * 10_000, b"warning\n" * 1000 + b"Error: failed\n"),
@@ -87,6 +100,61 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(result["stdout_truncated"])
         self.assertTrue(result["stderr_truncated"])
         self.assertEqual(result["stop_reason"], "output_limit")
+
+
+class ExecutionTests(unittest.TestCase):
+    def watch(self, source, *, seconds=2, cancel_on_ready=False):
+        cancelled = threading.Event()
+        on_ready = Mock(side_effect=cancelled.set if cancel_on_ready else None)
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", source], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            try:
+                result = execution._watch(process, time.monotonic() + seconds, cancelled, on_ready)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        return result, on_ready
+
+    def test_watch_stops_at_combined_stream_cap(self):
+        (streams, stop, overflow), ready = self.watch(
+            "import sys; sys.stdout.buffer.write(b'ready\\n' + b'a' * 40_000); sys.stdout.flush(); "
+            "sys.stderr.buffer.write(b'b' * 40_000); sys.stderr.flush()"
+        )
+        self.assertEqual(stop, "output_limit")
+        self.assertIn(overflow, (0, 1))
+        self.assertEqual(len(streams[0]) + len(streams[1]), execution.OUTPUT_BYTES)
+        self.assertGreaterEqual(len(streams[0]), execution.OUTPUT_BYTES - 40_000)
+        self.assertGreaterEqual(len(streams[1]), execution.OUTPUT_BYTES - 40_006)
+        ready.assert_called_once_with()
+
+    def test_watch_stops_on_disconnect(self):
+        (_, stop, _), ready = self.watch("import time; print('ready', flush=True); time.sleep(10)",
+                                       cancel_on_ready=True)
+        ready.assert_called_once_with()
+        self.assertEqual(stop, "cancelled")
+
+    def test_watch_stops_at_deadline(self):
+        (_, stop, _), _ = self.watch("import time; time.sleep(10)", seconds=.1)
+        self.assertEqual(stop, "deadline")
+
+    def test_expired_job_is_refused_before_any_launch(self):
+        missing = Path("/nonexistent")
+        job = ipc.parse_job(header(timeout_ms=0), os.getuid())
+        self.assertEqual(execution.execute(missing, missing, missing, job, os.getuid(), threading.Event()),
+                         {"status": "not_admitted", "reason": "expired"})
+
+    def test_guest_exit_status_host_signal_and_cgroup_oom(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = Path(root)
+            events = work / "memory.events"
+            events.write_text("oom 0\noom_kill 0\n")
+            for code, expected in ((137, (137, None)), (-9, (None, "killed"))):
+                (work / "outcome").write_text(str(code))
+                self.assertEqual(execution._outcome(work, work, 0), expected)
+            self.assertEqual(execution._outcome(work, work, -9), (None, "killed"))
+            events.write_text("oom 2\noom_kill 1\n")
+            self.assertEqual(execution._outcome(work, work, 0), (None, "memory_limit"))
+            self.assertEqual(execution._outcome(work, work, 1), (None, "memory_limit"))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -248,7 +316,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list((self.state / "pending").iterdir())), 1)
 
     async def test_stale_deadline_and_duplicate_active_id_are_refused(self):
-        stale, _ = await self.request(header(seconds=-1))
+        stale, _ = await self.request(header(timeout_ms=0))
         self.assertEqual((await self.receive(stale))["reason"], "expired")
         record = header()
         first, _ = await self.request(record)
@@ -257,3 +325,54 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.receive(duplicate))["reason"], "duplicate")
         self.release_active.set()
         self.assertEqual((await self.receive(first))["status"], "exited")
+
+    async def test_wrong_peer_receives_no_reply(self):
+        self.pool.app_uid = os.getuid() + 1
+        reader, writer = await asyncio.open_unix_connection(self.socket)
+        self.writers.append(writer)
+        self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b"")
+        self.assertEqual(list(self.executions), [])
+
+    async def test_full_global_queue_rejects_another_guest(self):
+        first, _ = await self.request(header("active"))
+        self.assertEqual((await self.receive(first))["status"], "admitted")
+        waiting = []
+        for index in range(server.MAX_QUEUED):
+            reader, _ = await self.request(header(f"guest-{index}"))
+            waiting.append(reader)
+            await self.queue_length(index + 1)
+        excess, _ = await self.request(header("excess"))
+        self.assertEqual((await self.receive(excess))["reason"], "queue_full")
+        self.release_active.set()
+        self.assertEqual((await self.receive(first))["status"], "exited")
+        for reader in waiting:
+            self.assertEqual((await self.receive(reader))["status"], "admitted")
+            self.assertEqual((await self.receive(reader))["status"], "exited")
+
+    async def test_waiting_limit_is_scoped_to_peer_and_fairness_key(self):
+        peer = self.pool.app_uid
+        active = ipc.parse_job(header("active"), peer)
+        first_guest = ipc.parse_job(header("guest"), peer)
+        other_peer = ipc.parse_job(header("guest"), peer + 1)
+        self.assertIsNone(self.pool._enqueue(active, asyncio.Event()))
+        self.assertIsNone(self.pool._enqueue(first_guest, asyncio.Event()))
+        self.assertIsNone(self.pool._enqueue(other_peer, asyncio.Event()))
+        self.assertEqual([job for job, _ in self.pool.queue], [first_guest, other_peer])
+
+    async def test_invalid_budget_gets_typed_refusal(self):
+        record = header(timeout_ms=ipc.MAX_TIMEOUT_MS + 1)
+        reader, _ = await self.request(record)
+        self.assertEqual(await self.receive(reader),
+                         {"run_id": record["run_id"], "status": "not_admitted", "reason": "invalid"})
+
+    async def test_encoded_reply_fits_limit(self):
+        writer = Mock(drain=AsyncMock())
+        result = execution.result_for(
+            "bash", (b"ready\n" + "é".encode() * execution.STDOUT_BYTES,
+                     "\U0001F600".encode() * execution.STDERR_BYTES), None, "output_limit"
+        )
+        await ipc.write_frame(writer, {"run_id": uuid.uuid4().hex, **result}, time.monotonic() + 1)
+        frame, = writer.write.call_args.args
+        size, = ipc.FRAME.unpack_from(frame)
+        self.assertEqual(size, len(frame) - ipc.FRAME.size)
+        self.assertLessEqual(size, ipc.MAX_REPLY)

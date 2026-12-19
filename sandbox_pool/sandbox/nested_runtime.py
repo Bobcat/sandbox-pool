@@ -307,7 +307,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
             supervisor.close()
             try:
                 _worker(worker, _STAGED_ROOT, group, run_id, protected, profile_name, deadline)
-            except Exception:
+            except BaseException:
                 os._exit(1)
             os._exit(0)
         worker.close()
