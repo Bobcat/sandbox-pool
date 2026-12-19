@@ -1,9 +1,6 @@
 # Local Sandbox Pool service
 
-Phase 1 provides `deploy/sandbox-pool.service` and the local Unix socket
-contract. The service uses the verified gVisor runtime and pinned assets
-from the OmniChat runner at `5d825cd`. The current OmniChat client switches
-to the new contract in phase 2.
+Sandbox Pool runs gVisor jobs using pinned assets and a local Unix socket.
 
 ## Build and verification
 
@@ -33,9 +30,8 @@ OmniChat build. Capture the host network namespace marker with
 `readlink /proc/self/ns/net` into `host-net.txt` before starting the unit.
 The launcher checks the ownership and hashes before binding the socket.
 
-On dc2, stop the old launcher and verify its jobs are gone before starting
-the pool. Keep OmniChat stopped during the smoke tests. From the configured
-app account, run both suites before connecting OmniChat.
+From the configured app account, run both suites on an idle pool before
+connecting OmniChat. The lifecycle suite interrupts a running test job.
 
 ```bash
 python3 -B -m tests.live_smoke
@@ -46,7 +42,7 @@ python3 -B -m tests.live_smoke --lifecycle
 The first suite checks real guest results, including the combined output
 cap, partial output on a guest exception and a 1 MiB CSV with a 26-second
 budget on the idle pool. Record `execution_ms` for that CSV. Runtime
-components share the guest's stderr pipe in phase 1. The Bash exit and
+components share the guest's stderr pipe. The Bash exit and
 Python timeout cases require that only the expected guest stderr is
 returned. Setup failures, host signals and cgroup memory kills return
 only a failure reason. A separate runtime diagnostics channel remains
@@ -59,8 +55,7 @@ pending marker. Check the service journal for `job=<id> recovered`
 followed by `Sandbox Pool ready` after the forced crash. Record
 `cleanup_ms` for the output stop, timeout and memory-limit cases before
 adjusting the ten-second cgroup cleanup allowance. The local socket tests
-verify that MP3 queues behind an active code job. Those tests can run
-with the old launcher active.
+verify that MP3 queues behind an active code job.
 
 ## Local socket contract
 

@@ -2,25 +2,9 @@
 
 Status: proposed, 18 December 2026
 
-Sandbox Pool grew out of OmniChat's local gVisor runner. It takes over
-admission, execution and cleanup so several applications can share one
-pool.
-
-OmniChat is the first client and initially runs beside the pool on dc2. It
-owns conversations, file access and tool selection. The job contract should
-also support a pool running on a separate machine.
-
-## Current runner
-
-OmniChat waits for the runner until the tool deadline. A client-wide lock
-and a serial listener limit Python, Bash, CSV creation and CSV inspection
-to one shared slot. A per-reply lock also keeps a reply's jobs in order.
-Each call runs in a fresh gVisor sandbox. MP3 inspection has its own
-listener.
-
-The reference implementation is [OmniChat main at `5d825cd`](https://github.com/Bobcat/omni-chat/tree/5d825cd4ff5855439d2fa588094ff75228178d7b).
-See the [client](https://github.com/Bobcat/omni-chat/blob/5d825cd4ff5855439d2fa588094ff75228178d7b/app/upstreams/runner/client.py#L91)
-and the [launcher](https://github.com/Bobcat/omni-chat/blob/5d825cd4ff5855439d2fa588094ff75228178d7b/runner/launcher.py#L304).
+Sandbox Pool handles admission, execution and cleanup for gVisor jobs.
+OmniChat connects over a local Unix socket and owns conversations, file
+access and tool selection.
 
 ## Connection and ownership
 
@@ -73,7 +57,7 @@ publishes any downloads after checking ownership again.
 OmniChat sends the time left in the tool or upload budget as integer
 milliseconds in `timeout_ms` just before writing the header. It keeps its
 original monotonic deadline and closes the socket when that deadline
-passes. The pool owns queue admission when OmniChat switches in phase 2.
+passes. Sandbox Pool owns queue admission.
 
 The pool adds the received duration to its own monotonic clock once.
 Queueing, upload, execution, cleanup and reply delivery share that budget.
@@ -196,35 +180,13 @@ The preview can mark a gap between the first and last lines. Output remains
 untrusted data. A shared Bash and Python workspace is a later option. It
 would reserve a slot for the whole reply, including the time between calls.
 
-## Implementation phases
-
-Record the rollback for each phase. If the state format changes, stop
-admission and settle jobs before backing up the idle runner state. Restore
-that state with the prior build and config for rollback. Finish recovery
-before reopening admission. Verify that the previous release starts with
-its matching state layout.
-
-### 1. Build the pool
-
-Build one Unix socket, one bounded FIFO queue and one execution slot. Use
-the common job header and relative timeout for all profiles. Reuse the verified
-gVisor setup, pinned assets and teardown checks from OmniChat. Implement the
-shared Python and Bash output format and typed inspection results. Run the
-fixed calculation that prints `385` as a smoke test of the ordinary Python
-profile.
-
-Provision the pool with its own service account, subordinate UID and GID
-ranges, systemd unit, state and runtime directories, and socket. Verify the
-pool's identity and limits before it accepts jobs. On dc2, run pool jobs
-only after the old launcher has drained and stopped. Use the cutover
-window in phase 2 for tests that require dc2.
+## Service verification
 
 **Acceptance.** Run Python, Bash, CSV inspection and MP3 inspection through
 the same socket. Verify that all four pass the common isolation checks.
 Compare the small CSV image against recorded results for the same fixtures,
 including a valid file, ragged rows, a BOM, quoted newlines, an oversized
-field, 10,001 rows, 129 columns and invalid UTF-8. Phase 2 checks the
-empty upload at the OmniChat API. Check that the fixed calculation
+field, 10,001 rows, 129 columns and invalid UTF-8. Check empty uploads at the OmniChat API. Check that the fixed calculation
 returns `385`. Cover MP3 waiting behind an active code job in the local
 socket tests, and MP3 execution after cancellation in the live smoke.
 
@@ -240,41 +202,14 @@ input, timeout, cancellation and restart recovery. Verify deadline refusal
 at admission and before launch. Test timeout conversion with an injected
 monotonic clock.
 
-### 2. Switch OmniChat to the pool
+## OmniChat verification
 
-In the same OmniChat change, route all sandbox jobs through the pool client
-and remove `runner/`, its service files and runner-only tests that now
-live in Sandbox Pool. Remove the old client protocol, client-wide runner
-admission locks, separate MP3 connection and Bash's Python wrapper. Keep
-the per-reply lock and the tests for OmniChat's tool and upload routes.
-Keep transcription local and disabled when the Python pilot is active.
-The ASR worker still decodes the original upload outside the sandbox.
+Use the [local service guide](local-pool.md) to verify the service. In
+OmniChat, verify CSV upload and download, Python with a selected CSV,
+Bash stderr and exit codes, and cancellation and queue errors. Test MP3
+uploads on a local instance with transcription enabled.
 
-Size the OmniChat deadlines for the pool's documented budget. The old
-14-second deadlines for CSV and Python leave about two seconds for setup
-and execution once the pool reserves cleanup time. Allow 25 seconds at
-execution start for the full execution window and add time for queueing
-and input transfer to the client deadline.
-
-Prepare both builds before the maintenance window. Stop OmniChat, drain
-and stop the old launcher, and confirm its job cgroups are empty. Start
-the pool, run the dc2 acceptance checks, then start the updated OmniChat.
-A short outage is expected. Disable the old launcher before bringing the
-app back. Keep the previous launcher build, config and idle state with the
-matching OmniChat revision and config for manual rollback. To roll back,
-stop OmniChat and the pool, confirm pool cleanup, then restore and start
-the previous pair.
-
-**Acceptance.** Verify CSV upload inspection, Python, Bash, Python with a
-selected CSV and `create_csv` in OmniChat. Verify that CSV generation and
-inspection share one deadline and that Bash stderr and nonzero exit codes
-reach the model. Test MP3 uploads on a local instance with transcription
-enabled and check that the Python pilot still disables that route. Check
-clear errors for queue overflow and restart. Exercise rollback and send a
-tool call and CSV upload through the restored pair. Test an MP3 upload
-after rollback where transcription is enabled. The rollback window ends
-when the new app and pool pass these checks. Then retire the old launcher
-and its sockets on dc2. The rollback build and state can be removed then.
+## Additional execution slots
 
 If a second slot is needed, measure two jobs beside the loaded models on
 dc2 and verify the aggregate limits and startup checks. Run two Python
@@ -283,7 +218,7 @@ isolation. Cancel one job and check that the other can finish. Exercise
 cleanup failure with a sibling active and restart with jobs waiting before
 enabling two slots in normal use.
 
-### 3. Add file output and temporary reads
+## File output and temporary reads
 
 Let approved tool jobs return files through the pool. Add bounded read-back
 of longer output when a task needs it. Keep chat download authorization in
