@@ -167,10 +167,11 @@ class Pool:
             fs = os.statvfs(work)
             needed = sum((size + fs.f_frsize - 1) // fs.f_frsize for size in (job.program_size, job.size))
             if needed > fs.f_bavail:
-                await self._send(writer, job, status="not_admitted", reason="input_capacity")
-                return
-            if job.deadline - time.monotonic() < MIN_REMAINING:
-                await self._send(writer, job, status="not_admitted", reason="expired")
+                result = {"status": "not_admitted", "reason": "input_capacity"}
+            elif job.deadline - time.monotonic() < MIN_REMAINING:
+                result = {"status": "not_admitted", "reason": "expired"}
+            if result is not None:
+                await self._send(writer, job, **result)
                 return
             await self._send(writer, job, status="admitted", storage=ipc.STORAGE)
             try:
@@ -207,7 +208,10 @@ class Pool:
             except Exception as exc:
                 raise CleanupFailed("Job cleanup could not be verified") from exc
             run_ms = int(1000 * (execution_ended - execution_started)) if execution_started is not None else 0
-            print(f"job={job.run_id} profile={job.profile} status={(result or {}).get('status', 'no_result')}"
+            outcome = f"status={(result or {}).get('status', 'no_result')}"
+            if result and result["status"] == "not_admitted":
+                outcome += f" reason={result['reason']}"
+            print(f"job={job.run_id} profile={job.profile} {outcome}"
                   f" queue_ms={int(1000 * (started - queued_at))} execution_ms={run_ms}"
                   f" cleanup_ms={int(1000 * (time.monotonic() - execution_ended))}"
                   + (f" phase={phase}" if phase else ""), flush=True)

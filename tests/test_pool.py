@@ -179,7 +179,11 @@ class StorageTests(unittest.TestCase):
             return Mock(st_dev=os.makedev(0, 28 if path == Path("/tmp") else 27))
 
         self.enterContext(patch.object(Path, "lstat", info))
-        self.fs = self.enterContext(patch.object(os, "statvfs", return_value=Mock(f_blocks=4096, f_frsize=4096)))
+        self.filesystems = {
+            Path("/var/tmp"): Mock(f_blocks=160 * 1024**2 // 4096, f_frsize=4096),
+            Path("/tmp"): Mock(f_blocks=16 * 1024**2 // 4096, f_frsize=4096),
+        }
+        self.enterContext(patch.object(os, "statvfs", side_effect=self.filesystems.__getitem__))
         self.settings = {storage._SWAP_MAX: "0", storage._CORE_FILTER: "00000000"}
         self.enterContext(patch.object(Path, "read_text", lambda path:
                                        "\n".join(self.mounts) if path == storage._MOUNTINFO else self.settings[path]))
@@ -189,7 +193,8 @@ class StorageTests(unittest.TestCase):
         storage.verify(self.work)
         original = self.mounts
         for old, new in (("noswap", "swap"), ("tmpfs", "ext4"), ("0:27", "0:29"),
-                         ("noexec", "exec"), (" / /var/tmp", " /other /var/tmp")):
+                         ("noexec", "exec"), ("nosuid", "suid"), ("nodev", "dev"),
+                         (" / /var/tmp", " /other /var/tmp")):
             self.mounts = [original[0].replace(old, new), original[1]]
             with self.subTest(option=old), self.assertRaises(RuntimeError):
                 storage.verify(self.work)
@@ -197,10 +202,13 @@ class StorageTests(unittest.TestCase):
             self.mounts = incomplete
             with self.assertRaises(RuntimeError):
                 storage.verify(self.work)
-        self.mounts = original
-        self.fs.return_value.f_blocks += 1
-        with self.assertRaises(RuntimeError):
-            storage.verify(self.work)
+
+    def test_each_mount_refuses_one_block_over_its_own_limit(self):
+        storage.verify(self.work)
+        for path, fs in self.filesystems.items():
+            with self.subTest(path=path), patch.object(fs, "f_blocks", fs.f_blocks + 1):
+                with self.assertRaises(RuntimeError):
+                    storage.verify(self.work)
 
     def test_reject_different_work_device_swap_or_core_limits(self):
         self.device = os.makedev(0, 29)
@@ -377,11 +385,44 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.executions), 1)
         self.assertEqual(list(storage.RUNS.iterdir()), [])
 
+    async def test_nonprivate_staging_stops_admission_before_creating_a_job(self):
+        storage.RUNS.chmod(0o755)
+        record = header()
+        reader, _ = await self.request(record, program=None)
+        self.assertEqual(await self.receive(reader),
+                         {"run_id": record["run_id"], "status": "failed", "reason": "restart"})
+        self.assertTrue(self.pool.failed.is_set())
+        self.verify.assert_not_called()
+        self.assertFalse(self.executions)
+        self.assertEqual(list(storage.RUNS.iterdir()), [])
+        self.assertEqual(list((self.state / "pending").iterdir()), [])
+
+    async def check_refusal_after_reservation(self, record, reason):
+        with patch.object(server, "print", create=True) as log:
+            reader, _ = await self.request(record, program=None)
+            self.assertEqual(await self.receive(reader),
+                             {"run_id": record["run_id"], "status": "not_admitted", "reason": reason})
+            await asyncio.wait_for(asyncio.gather(*self.pool.connections), 2)
+        log.assert_called_once()
+        self.assertIn(f"status=not_admitted reason={reason}", log.call_args.args[0])
+        self.assertFalse(self.executions)
+        self.assertEqual(list(storage.RUNS.iterdir()), [])
+        self.assertEqual(list((self.state / "pending").iterdir()), [])
+
     async def test_capacity_includes_separate_program_and_input_pages(self):
         with patch.object(server.os, "statvfs", return_value=Mock(f_bavail=1, f_frsize=4096)):
-            reader, _ = await self.request(header(size=1))
-            self.assertEqual((await self.receive(reader))["reason"], "input_capacity")
-        self.assertFalse(self.executions)
+            await self.check_refusal_after_reservation(header(size=1), "input_capacity")
+
+    async def test_verification_can_consume_the_remaining_admission_budget(self):
+        with patch.object(server, "time") as clock:
+            clock.monotonic.return_value = time.monotonic()
+
+            def advance_clock(work):
+                clock.monotonic.return_value = self.pool.active.deadline - server.MIN_REMAINING + 1
+
+            self.verify.side_effect = advance_clock
+            await self.check_refusal_after_reservation(header(), "expired")
+            self.verify.assert_called_once()
 
     async def test_invalid_and_partial_programs_do_not_launch_or_block_the_pool(self):
         for data in (b" ", b"\0", b"\xff"):
