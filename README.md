@@ -1,9 +1,11 @@
 # Sandbox Pool
 
-Sandbox Pool is a planned Linux service for running assistant tools in isolated
-sandboxes. It will share a limited number of execution slots fairly among users
-and return command output, errors, and exit status to the calling app.
+Sandbox Pool is a Linux service for running assistant tools in isolated gVisor
+sandboxes. It queues jobs from local clients over a Unix socket. It supports
+Python, Bash, CSV inspection, and MP3 inspection. For Python and Bash, it
+returns bounded output, errors, and the exit code when available.
 
-OmniChat is the first planned integration. The
-[design proposal](https://github.com/Bobcat/sandbox-pool/pull/1) describes the
-service and how the existing runner will move here.
+OmniChat will be the first client.
+
+- [Local setup, tests, and socket protocol](docs/local-pool.md)
+- [Service design](docs/design.md)
