@@ -12,12 +12,13 @@ from sandbox_pool.sandbox import bundle, gvisor_lifecycle, nested_runtime
 class RuntimeTests(TestCase):
     def test_guest_images_have_the_python_platform_directory_and_only_their_required_libraries(self):
         libs = {"lib/x86_64-linux-gnu/libtinfo.so.6", "lib/x86_64-linux-gnu/libreadline.so.8"}
+        python_only_lib = "lib/x86_64-linux-gnu/libfixture.so.1"
         extension = "usr/lib/python3.12/lib-dynload/fixture.so"
         with TemporaryDirectory() as tmp:
             assets = Path(tmp)
             (assets / "ffprobe").write_bytes(b"fixture")
             with tarfile.open(assets / bundle.PYTHON_LIBS_NAME, "w") as tar:
-                for name in sorted(libs | {extension}):
+                for name in sorted(libs | {extension, python_only_lib}):
                     member = tarfile.TarInfo(name)
                     member.size = 3
                     tar.addfile(member, io.BytesIO(b"lib"))
@@ -30,6 +31,7 @@ class RuntimeTests(TestCase):
                 with self.subTest(profile=profile):
                     for name in libs:
                         self.assertEqual((root / name).is_file(), profile in {"bash", "python"})
+                    self.assertEqual((root / python_only_lib).is_file(), profile == "python")
                     directory = root / "usr/lib/python3.12/lib-dynload"
                     self.assertTrue(directory.is_dir())
                     self.assertEqual(list(directory.iterdir()), [root / extension] if profile == "python" else [])
