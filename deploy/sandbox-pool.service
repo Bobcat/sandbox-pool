@@ -1,0 +1,29 @@
+[Unit]
+Description=Local gVisor Sandbox Pool
+
+[Service]
+Type=exec
+User=sandbox-pool
+Group=sandbox-pool
+EnvironmentFile=/etc/sandbox-pool.conf
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/sandbox-pool/launcher.pyz
+RuntimeDirectory=sandbox-pool
+RuntimeDirectoryMode=0700
+StateDirectory=sandbox-pool
+StateDirectoryMode=0700
+UMask=0077
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+Delegate=yes
+DelegateSubgroup=launcher
+MemoryMax=3G
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=225%
+CPUQuotaPeriodSec=100ms
+KillMode=control-group
+TimeoutStopSec=5s
+Restart=on-failure
+RestartSec=2s
