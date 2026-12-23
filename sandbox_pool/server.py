@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 import time
 
-from . import execution, ipc, recovery, storage
+from . import execution, files, ipc, recovery, storage
 from .sandbox.nested_runtime import SetupPhase
 
 
@@ -17,6 +17,8 @@ MAX_QUEUED = 8
 QUEUE_SECONDS = 20
 HEADER_SECONDS = 1
 UPLOAD_SECONDS = 30
+CHUNK = 64 * 1024
+CONTROL_RESERVE = 16 * 1024**2
 MIN_REMAINING = execution.CLEANUP_SECONDS + execution.DELIVERY_SECONDS + execution.MIN_RUN_SECONDS
 
 
@@ -47,7 +49,7 @@ class Pool:
         task.add_done_callback(self.connections.discard)
 
     async def serve(self, listener) -> None:
-        server = await asyncio.start_unix_server(self.connect, sock=listener, limit=ipc.MAX_PROGRAM,
+        server = await asyncio.start_unix_server(self.connect, sock=listener, limit=CHUNK,
                                                  backlog=MAX_CONNECTIONS)
         async with server:
             print("Sandbox Pool ready", flush=True)
@@ -121,21 +123,42 @@ class Pool:
                 elif (job, admitted) in self.queue:
                     self.queue.remove((job, admitted))
 
-    async def _send(self, writer: asyncio.StreamWriter, job: ipc.Job, **record) -> None:
+    async def _send(self, writer: asyncio.StreamWriter, job: ipc.Job, *, payload: bytes = b"", **record) -> None:
         delivery = time.monotonic() + execution.DELIVERY_SECONDS
         # A refusal should still be diagnosable if it was stale on arrival.
         deadline = delivery if record["status"] == "not_admitted" else min(delivery, job.deadline)
         await ipc.write_frame(writer, {"run_id": job.run_id, **record}, deadline)
+        if payload:
+            async with asyncio.timeout_at(deadline):
+                view = memoryview(payload)
+                for start in range(0, len(view), CHUNK):
+                    writer.write(view[start:start + CHUNK])
+                    await writer.drain()
 
-    async def _transfer(self, reader: asyncio.StreamReader, job: ipc.Job, work: Path) -> None:
+    async def _transfer(self, reader: asyncio.StreamReader, job: ipc.Job, work: Path) -> tuple[int, int]:
         deadline = min(job.deadline - MIN_REMAINING, time.monotonic() + UPLOAD_SECONDS)
         async with asyncio.timeout_at(deadline):
             program = await reader.readexactly(job.program_size)
-        if b"\0" in program or not program.decode("utf-8").strip():
-            raise ValueError("Invalid program")
-        with (work / "program").open("xb") as target:
-            target.write(program)
-        (work / "program").chmod(0o444)
+            if b"\0" in program or not program.decode("utf-8").strip():
+                raise ValueError("Invalid program")
+            with (work / "program").open("xb") as target:
+                target.write(program)
+            (work / "program").chmod(0o444)
+            snapshot = work / "snapshot"
+            with snapshot.open("xb") as target:
+                remaining = job.files_size
+                while remaining:
+                    data = await reader.readexactly(min(remaining, CHUNK))
+                    target.write(data)
+                    remaining -= len(data)
+            snapshot.chmod(0o400)
+            count = size = 0
+            with snapshot.open("rb") as source:
+                for path, length, _ in files.records(source):
+                    if path.startswith("input/"):
+                        count += 1
+                        size += max(length, 0)
+            return count, size
 
     async def _run(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, job: ipc.Job,
                    queued_at: float) -> None:
@@ -147,6 +170,7 @@ class Pool:
         started = time.monotonic()
         execution_started = None
         result = None
+        payload = b""
         phase = None
         work = storage.RUNS / job.run_id
         try:
@@ -154,7 +178,8 @@ class Pool:
             work.mkdir(mode=0o700)
             storage.verify(work)
             fs = os.statvfs(work)
-            if job.program_size > fs.f_bavail * fs.f_frsize:
+            required = job.program_size + job.files_size + files.MAX_WIRE + CONTROL_RESERVE
+            if required > fs.f_bavail * fs.f_frsize:
                 result = {"status": "not_admitted", "reason": "input_capacity"}
             elif job.deadline - time.monotonic() < MIN_REMAINING:
                 result = {"status": "not_admitted", "reason": "expired"}
@@ -163,7 +188,7 @@ class Pool:
                 return
             await self._send(writer, job, status="admitted", storage=ipc.STORAGE)
             try:
-                await self._transfer(reader, job, work)
+                usage = await self._transfer(reader, job, work)
             except ValueError:
                 result = {"status": "not_admitted", "reason": "invalid"}
             except TimeoutError:
@@ -182,6 +207,16 @@ class Pool:
                 try:
                     execution_started = time.monotonic()
                     result = await asyncio.to_thread(self.execute, job, cancelled)
+                    if not cancelled.is_set() and result["status"] == "exited":
+                        if (work / "discarded").exists():
+                            result["files_error"] = (work / "discarded").read_text()
+                        else:
+                            try:
+                                payload = await asyncio.to_thread(files.read_returned, work, usage)
+                            except ValueError:
+                                result["files_error"] = "invalid_tree"
+                            else:
+                                result["files_size"] = len(payload)
                     if cancelled.is_set():
                         result = None
                 finally:
@@ -204,7 +239,7 @@ class Pool:
                   f" cleanup_ms={int(1000 * (time.monotonic() - execution_ended))}"
                   + (f" phase={phase}" if phase else ""), flush=True)
         if result is not None:
-            await self._send(writer, job, **result)
+            await self._send(writer, job, payload=payload, **result)
 
     @staticmethod
     def _phase(work: Path) -> str:

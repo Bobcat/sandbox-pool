@@ -24,9 +24,9 @@ On one host, the pool listens on a Unix socket. It grants access to
 configured client accounts. Linux supplies the peer credentials that each
 side verifies. One connection carries one job. The client sends a bounded
 header with its run ID, profile, deadline, scheduling key, access class,
-required storage and program length. Before queueing, the pool checks
-that the client account may request the class and profile. The client
-sends code only after the pool confirms volatile staging on that socket.
+required storage, program length and file transfer length. The pool checks
+the account's access to the class and profile before queueing. The client
+sends code and files once the pool confirms volatile staging on that socket.
 Each client generates a fresh random run ID per job. The pool scopes IDs
 to the client account and refuses duplicate IDs among queued or active
 jobs. Each job returns its result over its own connection. If the socket
@@ -55,13 +55,13 @@ original monotonic deadline and closes the socket when that deadline
 passes. Sandbox Pool owns queue admission.
 
 The pool adds the received duration to its own monotonic clock once.
-The budget covers queueing, program transfer, execution, cleanup and
-reply delivery.
+The budget covers queueing, code and file transfer, execution, file
+collection, cleanup and reply delivery.
 The first local implementation accepts at most 300 seconds in the
 header and caps queue wait and execution separately. The client deadline
 also covers the time spent sending the header.
 
-Before admitting a job, check that enough time remains for program transfer,
+Before admitting a job, check that enough time remains for transfer,
 startup, the profile's minimum useful runtime, cleanup and delivery of the
 result. Return `not_admitted: expired` if that time is gone. Recheck the
 budget for the remaining steps before launch. Cap execution at the smaller
@@ -81,9 +81,9 @@ queued job per key and eight total. A full queue returns
 and bounds the time and concurrent connections used for reading headers.
 Waiting jobs hold bounded headers in memory. Write an empty durable
 pending marker before creating the job directory. Verify the private
-tmpfs mounts and available space for the program before confirming
-[admission](local-pool.md#local-socket-contract). Discard incomplete
-programs on expiry or disconnect.
+tmpfs mounts and space for the program, both file transfers and control
+files before confirming [admission](local-pool.md#local-socket-contract).
+Discard incomplete transfers on expiry or disconnect.
 
 With two slots, consider only jobs within their applicable slot and byte
 limits. Prefer a key with fewer running jobs and break ties with the
@@ -147,28 +147,26 @@ Record queue wait, execution and cleanup time separately.
 
 ### Files and temporary reads
 
-Mount a job-private, size-limited tmpfs as the guest's output directory.
-The trusted supervisor ends and reaps all workload processes before
-starting a collector in a fresh sandbox under its own UID. The collector
-gets a read-only mount of the output directory and its own output channel.
-Workload and collector processes run without effective capabilities.
+Bash and Python receive the same [file records](local-pool.md#file-records).
+The supervisor populates fresh, bounded mounts before starting gVisor.
+It seals `/input/` read-only and leaves `/output/` writable. Each mount
+allows 64 MiB plus one page per permitted entry for partial pages.
+Guest `/tmp/` holds 256 KiB and disappears after the call.
 
-The collector streams regular files and rejects links, special files and
-invalid names. Only the isolated collector opens guest-created filesystem
-entries. The launcher checks the frames, including a flat display name with
-a bounded length and without path separators or control characters, logical
-file size, total bytes and file count. A bad frame rejects the file output.
+After a normal exit, including a nonzero exit, the supervisor waits for
+all workload processes to leave the job cgroup and seals `/output/`
+read-only. A child process collects the tree in private mount, IPC and
+network namespaces. Its root is the sealed output mount. It retains only
+a private result descriptor and runs with the file owner's subordinate
+UID and GID, no supplementary groups, no capabilities and no new privileges.
 
-Validate content in a fresh sandbox profile after collection. Reserve time
-for collection and validation at admission. Use the same job slot and
-deadline for both, with one sandbox active at a time. Stage no output
-files on the host filesystem outside the job's tmpfs. The launcher holds
-approved bytes in memory within the per-job file byte limit until cleanup
-and delivery. Include this reservation in the host memory budget and
-release it on delivery, disconnect or expiry. A restart discards the
-buffer and recovery removes any remaining mounts and staging. OmniChat
-checks ownership and serves files as attachments with `nosniff`. It owns
-download access and retention.
+Only the collector walks guest-created paths. It opens entries relative
+to directory descriptors with `openat2`, rejects links and special files,
+and copies bytes without parsing file contents. The pool rechecks record
+names, lengths and totals against the unchanged inputs. A failed check
+discards the whole replacement. Collection uses the job's existing slot
+and deadline. The pool holds the bounded reply in memory across cleanup,
+then sends it to the client. OmniChat owns persistence and download access.
 
 For longer text, return a bounded copy to the client for read-back using
 the same decoding and escaping as the preview. OmniChat keeps the copy in
@@ -222,8 +220,7 @@ collection waits for workload teardown when a workload process is still
 alive. Confirm that workload and collector processes have zero effective
 capabilities. Verify the launcher rejects malformed frames, including
 invalid names, and test files beyond type, byte or count limits. Check
-validation within the original deadline, publication after cleanup and
-attachment headers. Exercise expiry, cancellation and restart before
+collection within the original deadline and delivery after cleanup. Exercise expiry, cancellation and restart before
 delivery. Verify that output mounts and pending bytes are cleared.
 
 ### 4. Prepare public use

@@ -8,6 +8,7 @@ import socket
 import struct
 import time
 
+from .files import MAX_WIRE
 from .profiles import PROFILES
 
 
@@ -19,7 +20,7 @@ MAX_REPLY = 6 * (16 * 1024 + 4 * 1024) + 2048
 MAX_PROGRAM = 4096
 MAX_TIMEOUT_MS = 300_000
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
-FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "program_size", "storage"}
+FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "program_size", "files_size", "storage"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Job:
     deadline: float
     key: str
     program_size: int
+    files_size: int
 
     @property
     def identity(self) -> tuple[int, str]:
@@ -80,7 +82,10 @@ def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     length = record["program_size"]
     if type(length) is not int or not 1 <= length <= MAX_PROGRAM:
         raise ValueError("Invalid program size")
-    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length)
+    files_size = record["files_size"]
+    if type(files_size) is not int or not 0 <= files_size <= MAX_WIRE:
+        raise ValueError("Invalid snapshot size")
+    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length, files_size)
 
 
 async def write_frame(writer: asyncio.StreamWriter, record: dict, deadline: float) -> None:

@@ -74,10 +74,11 @@ directory. The previous launcher requires it at startup.
 
 The unit mounts private `noswap` tmpfs filesystems at `/var/tmp` (160 MiB)
 and `/tmp` (16 MiB). The first holds one job under
-`/var/tmp/sandbox-pool/<run_id>`, including its program and
-RootlessKit state. The second covers helper temporary files. Inside the
-guest runtime, the existing private tmpfs mounts and cgroup limits still
-apply. Output travels through bounded pipes and the client socket.
+`/var/tmp/sandbox-pool/<run_id>`, including its program, incoming and
+outgoing file records and RootlessKit state. Before admission, the pool
+reserves room for the declared request, the largest permitted file reply
+and 16 MiB for control files. The second mount covers helper temporary
+files. Guest files use separate mounts inside the job's cgroup.
 
 The launcher checks the mounts, swap limit, core limits and dump filter
 at startup and before each admission. A failed check stops admission.
@@ -110,7 +111,9 @@ python3 -B -m tests.live_smoke --lifecycle
 The first suite exercises all 25 additional Bash utilities in guest
 `/tmp/`, including recursive globs and a JSON query. It checks Python
 libraries, scratch isolation, the combined output cap and partial output
-on a guest exception.
+on a guest exception. It passes Bash output into Python and checks input
+permissions, file bytes, modification times, deletions and rejection of
+links, invalid names and oversized replacements.
 Runtime components share the guest's stderr pipe. The Bash exit and
 Python timeout cases require that only the expected guest stderr is
 returned. Setup failures, host signals and cgroup memory kills return
@@ -133,7 +136,8 @@ Frames carry a four-byte network-order length followed by a UTF-8 JSON
 object. Each connection carries one job. Send a random 32-character
 lowercase hex `run_id`, a `profile` of `python` or `bash`, `timeout_ms` from
 0 to 300,000, a `fairness_key`, `access` set to `local`, `storage` set to
-`volatile-v1` and `program_size` in UTF-8 bytes. The header accepts exactly
+`volatile-v1`, `program_size` in UTF-8 bytes and `files_size` in bytes
+(including file metadata, zero for an empty tree). The header accepts exactly
 these fields and at most 1,024 bytes. Programs must contain 1 to 4,096
 bytes of UTF-8 code, with no NUL bytes and at least one non-whitespace
 character. Send the remaining time just before writing the header.
@@ -141,19 +145,20 @@ The pool starts that budget on receipt. The client closes the connection
 when its own monotonic deadline passes.
 
 Allow 25,000 ms at execution start to give a job the full 13 seconds
-for sandbox setup and execution, 11 seconds for stopping and cleanup,
-and 1 second for reply delivery. Add the expected queue and program
+for setup, execution and file collection, 11 seconds for stopping and
+cleanup, and 1 second for reply delivery. Add the expected queue and
 transfer time when setting the client deadline. For example, a client
 that allows the full 20-second queue wait needs 45 seconds plus time to
-transfer the program. If less than 13,000 ms remain at admission, the
+transfer the program and files. If less than 13,000 ms remain at admission, the
 pool replies with `not_admitted: expired`. That threshold covers 11
 seconds for stopping and cleanup, 1 second for delivery and at least
 1 second for setup and execution.
 
 Require an admission frame containing exactly the original `run_id`,
 `status` set to `admitted` and `storage` set to `volatile-v1`. On that same
-socket, send exactly `program_size` raw bytes of code. Close the socket
-without sending code if admission is missing or incompatible.
+socket, send exactly `program_size` raw bytes of code followed by
+`files_size` bytes of [file records](#file-records). Close the socket
+without sending either if admission is missing or incompatible.
 A `not_admitted` reply carries a reason such as `expired` or `queue_full`.
 Invalid jobs with a valid `run_id` receive `not_admitted: invalid`.
 The final frame arrives after cleanup and includes the same run ID. Python
@@ -163,3 +168,32 @@ returns a failed result with reason `killed` or `memory_limit`. These
 results carry no output or guest exit code.
 Close the socket to cancel a job. Each request uses a fresh ID. A lost
 connection after admission is reported to the caller.
+
+### File records
+
+Send parents before children. Each record starts with three big-endian
+integers (`!Hiq` in Python), followed by the UTF-8 path and raw file bytes.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| Path length | Unsigned 16-bit | Number of UTF-8 bytes in the path |
+| Data length | Signed 32-bit | File size, zero for an empty file, −1 for a directory |
+| Modification time | Signed 64-bit | Nanoseconds since the Unix epoch |
+
+Paths start with `input/` or `output/`. Omit the roots. Use unique paths
+of at most 1,024 bytes with up to 16 components below the root. Each name
+must pass [the path checks](../sandbox_pool/files.py). Count up to 256
+entries and 64 MiB of file contents across both trees. The largest
+encoded transfer is 67,374,592 bytes including names and headers.
+
+Every `exited` result includes exactly one of the following fields,
+regardless of the exit code.
+
+- `files_size` gives the number of bytes immediately following the JSON
+  frame. These records replace the entire output tree. Zero clears it.
+- `files_error` reports `invalid_tree`, `quota` or `unreadable`. Keep the old
+  output tree. The program's exit code and text previews still apply.
+
+Count the returned output against the remaining allowance after inputs.
+A stop, failure, refusal or incomplete transfer provides no replacement.
+Never apply a partial reply.

@@ -166,7 +166,7 @@ def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
     _stage_archive_libs(assets / PYTHON_LIBS_NAME, root, only=BASH_ARCHIVE_LIBS if profile_name == "bash" else None)
     # CPython also needs this directory in the minimal Bash image.
     (root / "usr/lib/python3.12/lib-dynload").mkdir(parents=True, exist_ok=True)
-    for directory in ("proc", "tmp", "dev"):
+    for directory in ("proc", "tmp", "dev", "input", "output"):
         (root / directory).mkdir()
     script = root / "entrypoint.py"
     script.write_text(CHECK_GUEST + profile.guest)
@@ -188,6 +188,10 @@ def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
         },
         "mounts": [
             {"destination": "/proc", "type": "proc", "source": "proc", "options": ["nosuid", "nodev", "noexec"]},
+            {"destination": "/input", "type": "bind", "source": "/job/input",
+             "options": ["bind", "ro", "nosuid", "nodev", "noexec"]},
+            {"destination": "/output", "type": "bind", "source": "/job/output",
+             "options": ["bind", "rw", "nosuid", "nodev", "noexec"]},
             {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
              "options": ["size=256k", "mode=1777", "nosuid", "nodev", "noexec"]},
         ],
