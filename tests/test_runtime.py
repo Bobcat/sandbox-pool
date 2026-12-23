@@ -11,11 +11,17 @@ from sandbox_pool.sandbox import bundle, gvisor_lifecycle, nested_runtime
 
 class RuntimeTests(TestCase):
     def test_guest_images_have_the_python_platform_directory_and_only_their_required_libraries(self):
-        libs = {"lib/x86_64-linux-gnu/libtinfo.so.6", "lib/x86_64-linux-gnu/libreadline.so.8"}
+        libs = {"lib/x86_64-linux-gnu/libtinfo.so.6", "lib/x86_64-linux-gnu/libreadline.so.8",
+                "lib/x86_64-linux-gnu/libcrypto.so.3"}
         python_only_lib = "lib/x86_64-linux-gnu/libfixture.so.1"
         extension = "usr/lib/python3.12/lib-dynload/fixture.so"
         with TemporaryDirectory() as tmp:
             assets = Path(tmp)
+            bash_only = {"usr/bin/jq", "lib/x86_64-linux-gnu/libjq.so.1"}
+            for name in bash_only:
+                path = assets / "image" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
             with tarfile.open(assets / bundle.PYTHON_LIBS_NAME, "w") as tar:
                 for name in sorted(libs | {extension, python_only_lib}):
                     member = tarfile.TarInfo(name)
@@ -25,11 +31,14 @@ class RuntimeTests(TestCase):
                 work = assets / profile
                 root = work / "rootfs"
                 (root / "usr/bin").mkdir(parents=True)
-                with patch.object(bundle, "IMAGE_HASHES", {}), patch.object(bundle, "BASH_IMAGE_HASHES", {}):
+                with (patch.object(bundle, "IMAGE_HASHES", {}),
+                      patch.object(bundle, "BASH_IMAGE_HASHES", dict.fromkeys(bash_only))):
                     bundle.stage_bundle(assets, work, profile)
                 with self.subTest(profile=profile):
                     for name in libs:
                         self.assertTrue((root / name).is_file())
+                    for name in bash_only:
+                        self.assertEqual((root / name).is_file(), profile == "bash")
                     self.assertEqual((root / python_only_lib).is_file(), profile == "python")
                     directory = root / "usr/lib/python3.12/lib-dynload"
                     self.assertTrue(directory.is_dir())
@@ -40,7 +49,8 @@ class RuntimeTests(TestCase):
             root = Path(tmp)
             archive = root / bundle.PYTHON_LIBS_NAME
             with tarfile.open(archive, "w") as tar:
-                tar.addfile(tarfile.TarInfo("lib/x86_64-linux-gnu/libtinfo.so.6"))
+                for name in ("libtinfo.so.6", "libreadline.so.8"):
+                    tar.addfile(tarfile.TarInfo(f"lib/x86_64-linux-gnu/{name}"))
             with self.assertRaisesRegex(RuntimeError, "Missing required libraries"):
                 bundle._stage_archive_libs(archive, root, only=bundle.BASH_ARCHIVE_LIBS)
 

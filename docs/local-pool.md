@@ -20,6 +20,36 @@ cp -R sandbox_pool "$build_dir/src/"
 python3 -B -m zipapp "$build_dir/src" -m sandbox_pool.launcher:main -o "$build_dir/launcher.pyz"
 ```
 
+Stage the Bash files from the [pinned Ubuntu packages](../sandbox_pool/python-system-packages.lock)
+as a regular user. Run this from the repository root with the same
+`build_dir`. The script copies the contents of each binary and shared
+library under its guest path.
+
+```bash
+/usr/bin/python3 -B - "$build_dir/image" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+from sandbox_pool.sandbox.bundle import BASH_IMAGE_HASHES, trusted_file
+
+for name, digest in BASH_IMAGE_HASHES.items():
+    source = (Path("/") / name).resolve(strict=True)
+    trusted_file(source)
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SystemExit(f"Unexpected Bash asset: {source}")
+    target = Path(sys.argv[1]) / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as out:
+        out.write(data)
+PYTHON
+```
+
+Install these files alongside the base image as root-owned regular files
+with mode `0444`. Keep the existing pinned `python-libs.tar`. It supplies
+`libcrypto.so.3` for `sort` as well as the Bash and awk terminal libraries.
+Run the live checks before advertising the new commands in OmniChat.
+
 The systemd unit expects a dedicated `sandbox-pool` account with its own
 65,536 subordinate UIDs and GIDs and no supplementary groups. Set
 `SANDBOX_POOL_APP_UID` in the root-owned `/etc/sandbox-pool.conf` to the
@@ -77,8 +107,10 @@ sudo -v
 python3 -B -m tests.live_smoke --lifecycle
 ```
 
-The first suite checks Python libraries, Bash commands, scratch isolation,
-the combined output cap and partial output on a guest exception.
+The first suite exercises all 25 additional Bash utilities in guest
+`/tmp/`, including recursive globs and a JSON query. It checks Python
+libraries, scratch isolation, the combined output cap and partial output
+on a guest exception.
 Runtime components share the guest's stderr pipe. The Bash exit and
 Python timeout cases require that only the expected guest stderr is
 returned. Setup failures, host signals and cgroup memory kills return
