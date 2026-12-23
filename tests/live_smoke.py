@@ -15,6 +15,39 @@ SOCKET = Path("/run/sandbox-pool/pool.sock")
 STATE = Path("/var/lib/sandbox-pool")
 SERVICE = "sandbox-pool.service"
 CGROUP = Path("/sys/fs/cgroup/system.slice") / SERVICE
+BASH_UTILITIES = r"""
+set -euo pipefail
+shopt -s globstar
+cd /tmp
+dir=batch/nested/deeper
+mkdir -p "$dir"
+printf 'b:2\na:1\na:1\n' > expected
+tee "$dir/rows.txt" < expected | sort | uniq > rows
+paths=(batch/**/*.txt)
+test "${#paths[@]}" = 1
+test "$(basename "${paths[0]}")" = rows.txt
+test "$(dirname "${paths[0]}")" = "$dir"
+test "$(realpath rows)" = /tmp/rows
+test "$(ls "$dir")" = rows.txt
+test "$(stat -c %s rows)" = 8
+du -s batch > usage
+test -s usage
+find batch -name '*.txt' -print0 | xargs -0 cat | cmp - expected
+cut -d: -f1 rows | tr a-z A-Z > keys
+cut -d: -f2 rows > values
+paste -d: keys values > joined
+printf 'A:1\nB:2\n' | diff - joined
+cp joined copy
+mv copy moved
+cmp joined moved
+touch -d @123 moved
+test "$(stat -c %Y moved)" = 123
+test "$(date -u -d @0 +%F)" = 1970-01-01
+sleep 0
+printf '["blue","amber"]\n' | jq -e '.[] | select(test("^a")) == "amber"'
+rm "$dir/rows.txt"
+rmdir "$dir" batch/nested batch
+"""
 
 
 @asynccontextmanager
@@ -78,6 +111,9 @@ async def check_profiles() -> None:
                 f"stdout={bash.get('stdout', '')[:120]!r}, stderr={bash.get('stderr', '')[:240]!r}")
     awk = await call("bash", program="awk 'BEGIN { print 6 * 7 }'")
     require((awk.get("exit_code"), awk.get("stdout"), awk.get("stderr")) == (0, "42\n", ""), "awk in Bash image")
+    utilities = await call("bash", program=BASH_UTILITIES)
+    require((utilities.get("exit_code"), utilities.get("stdout"), utilities.get("stderr")) == (0, "true\n", ""),
+            f"Bash utilities, exit={utilities.get('exit_code')}, stderr={utilities.get('stderr', '')[:240]!r}")
     scratch = await call("bash", program="printf scratch > /tmp/marker")
     require(scratch.get("exit_code") == 0, "writable guest scratch")
     for profile, program in (("bash", "test ! -e /tmp/marker"),
