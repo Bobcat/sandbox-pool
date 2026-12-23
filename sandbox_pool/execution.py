@@ -10,7 +10,7 @@ import time
 
 from . import storage
 from .ipc import Job
-from .profiles import PROFILES, csv, mp3
+from .profiles import PROFILES
 
 
 STDOUT_BYTES = 16 * 1024
@@ -44,7 +44,7 @@ def _preview(raw: bytes, limit: int, *, keep_tail: bool = False) -> tuple[str, b
     return normalized[:limit].decode("utf-8", errors="ignore"), True
 
 
-def result_for(profile: str, streams: tuple[bytes, bytes], code: int | None,
+def result_for(streams: tuple[bytes, bytes], code: int | None,
                stop: str | None, overflow_stream: int | None = None) -> dict:
     if stop in {"runtime_failed", "killed", "memory_limit"}:
         # Host failures can leave runtime diagnostics in the guest pipes.
@@ -53,12 +53,6 @@ def result_for(profile: str, streams: tuple[bytes, bytes], code: int | None,
     if not stdout.startswith(b"ready\n"):
         return {"status": "failed", "reason": stop or "runtime_failed"}
     stdout = stdout.removeprefix(b"ready\n")
-    if profile in {"csv", "mp3"}:
-        if stop is not None or code is None:
-            return {"status": "failed", "reason": stop or "runtime_failed"}
-        parser = csv.outcome if profile == "csv" else mp3.outcome
-        return parser(stdout, code) or {"status": "failed", "reason": "invalid_output"}
-
     output, output_cut = _preview(stdout, STDOUT_BYTES)
     errors, errors_cut = _preview(stderr, STDERR_BYTES, keep_tail=True)
     return {
@@ -150,7 +144,7 @@ def execute(assets: Path, unit: Path, job: Job, app_uid: int,
         if stop is None:
             assert process.returncode is not None
             code, stop = _outcome(work, group, process.returncode)
-        return result_for(job.profile, streams, code, stop, overflow)
+        return result_for(streams, code, stop, overflow)
     finally:
         if process.poll() is None:
             (work / "cancelled").touch()

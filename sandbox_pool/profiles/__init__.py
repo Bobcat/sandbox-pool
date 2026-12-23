@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from . import csv, mp3, python
+from . import python
 
 
 CHECK_GUEST = """\
@@ -28,11 +28,10 @@ os.execve('/usr/bin/bash', ['/usr/bin/bash', '--noprofile', '--norc', '-c', comm
           {'PATH': '/usr/bin', 'LC_ALL': 'C'})
 """
 
-INSPECTION_LIMITS = {
-    "memory.max": "167772160", "memory.swap.max": "0", "pids.max": "56",
-    "cpu.max": "25000 100000",
+CODE_LIMITS = {
+    "memory.max": "2147483648", "memory.swap.max": "0", "pids.max": "56",
+    "cpu.max": "200000 100000",
 }
-CODE_LIMITS = {**INSPECTION_LIMITS, "memory.max": "2147483648", "cpu.max": "200000 100000"}
 
 
 @dataclass(frozen=True)
@@ -40,18 +39,10 @@ class Profile:
     guest: str
     limits: dict[str, str]
     image_mib: int
-    input_name: str
-    input_limit: int
-    program_name: str = ""
-
-    @property
-    def has_program(self) -> bool:
-        return bool(self.program_name)
+    program_name: str
 
 
 PROFILES = {
-    "python": Profile(python.GUEST, CODE_LIMITS, 256, "input.csv", csv.MAX_BYTES, "code.py"),
-    "bash": Profile(BASH_GUEST, CODE_LIMITS, 32, "input.csv", csv.MAX_BYTES, "command.sh"),
-    "csv": Profile(csv.GUEST, INSPECTION_LIMITS, 32, "input.csv", csv.MAX_BYTES),
-    "mp3": Profile(mp3.GUEST, INSPECTION_LIMITS, 32, "input.mp3", 128 * 1024 * 1024),
+    "python": Profile(python.GUEST, CODE_LIMITS, 256, "code.py"),
+    "bash": Profile(BASH_GUEST, CODE_LIMITS, 32, "command.sh"),
 }

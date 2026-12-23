@@ -19,7 +19,7 @@ MAX_REPLY = 6 * (16 * 1024 + 4 * 1024) + 2048
 MAX_PROGRAM = 4096
 MAX_TIMEOUT_MS = 300_000
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
-FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "input_size", "program_size", "storage"}
+FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "program_size", "storage"}
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,6 @@ class Job:
     profile: str
     deadline: float
     key: str
-    size: int
     program_size: int
 
     @property
@@ -72,18 +71,16 @@ def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     name = record.get("profile")
     if not isinstance(name, str) or name not in PROFILES or record.get("access") != "local":
         raise ValueError("Profile or access class is unavailable")
-    profile = PROFILES[name]
     if record.keys() != FIELDS or record["storage"] != STORAGE or not valid_run_id(record["run_id"]):
         raise ValueError("Invalid job header")
-    key, size, timeout_ms = (record[key] for key in ("fairness_key", "input_size", "timeout_ms"))
+    key, timeout_ms = record["fairness_key"], record["timeout_ms"]
     if (not isinstance(key, str) or not TOKEN.fullmatch(key)
-            or type(size) is not int or not (0 if profile.has_program else 1) <= size <= profile.input_limit
             or type(timeout_ms) is not int or not 0 <= timeout_ms <= MAX_TIMEOUT_MS):
         raise ValueError("Invalid job metadata")
     length = record["program_size"]
-    if type(length) is not int or not 0 <= length <= MAX_PROGRAM or bool(length) != profile.has_program:
+    if type(length) is not int or not 1 <= length <= MAX_PROGRAM:
         raise ValueError("Invalid program size")
-    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, size, length)
+    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length)
 
 
 async def write_frame(writer: asyncio.StreamWriter, record: dict, deadline: float) -> None:

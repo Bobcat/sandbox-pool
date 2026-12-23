@@ -17,7 +17,6 @@ MAX_QUEUED = 8
 QUEUE_SECONDS = 20
 HEADER_SECONDS = 1
 UPLOAD_SECONDS = 30
-TRANSFER_CHUNK = 64 * 1024
 MIN_REMAINING = execution.CLEANUP_SECONDS + execution.DELIVERY_SECONDS + execution.MIN_RUN_SECONDS
 
 
@@ -48,7 +47,7 @@ class Pool:
         task.add_done_callback(self.connections.discard)
 
     async def serve(self, listener) -> None:
-        server = await asyncio.start_unix_server(self.connect, sock=listener, limit=TRANSFER_CHUNK,
+        server = await asyncio.start_unix_server(self.connect, sock=listener, limit=ipc.MAX_PROGRAM,
                                                  backlog=MAX_CONNECTIONS)
         async with server:
             print("Sandbox Pool ready", flush=True)
@@ -131,22 +130,12 @@ class Pool:
     async def _transfer(self, reader: asyncio.StreamReader, job: ipc.Job, work: Path) -> None:
         deadline = min(job.deadline - MIN_REMAINING, time.monotonic() + UPLOAD_SECONDS)
         async with asyncio.timeout_at(deadline):
-            if job.program_size:
-                program = await reader.readexactly(job.program_size)
-                if b"\0" in program or not program.decode("utf-8").strip():
-                    raise ValueError("Invalid program")
-                with (work / "program").open("xb") as target:
-                    target.write(program)
-                (work / "program").chmod(0o444)
-            if not job.size:
-                return
-            with (work / "input").open("xb") as target:
-                remaining = job.size
-                while remaining:
-                    data = await reader.readexactly(min(remaining, TRANSFER_CHUNK))
-                    target.write(data)
-                    remaining -= len(data)
-        (work / "input").chmod(0o444)
+            program = await reader.readexactly(job.program_size)
+        if b"\0" in program or not program.decode("utf-8").strip():
+            raise ValueError("Invalid program")
+        with (work / "program").open("xb") as target:
+            target.write(program)
+        (work / "program").chmod(0o444)
 
     async def _run(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, job: ipc.Job,
                    queued_at: float) -> None:
@@ -165,8 +154,7 @@ class Pool:
             work.mkdir(mode=0o700)
             storage.verify(work)
             fs = os.statvfs(work)
-            needed = sum((size + fs.f_frsize - 1) // fs.f_frsize for size in (job.program_size, job.size))
-            if needed > fs.f_bavail:
+            if job.program_size > fs.f_bavail * fs.f_frsize:
                 result = {"status": "not_admitted", "reason": "input_capacity"}
             elif job.deadline - time.monotonic() < MIN_REMAINING:
                 result = {"status": "not_admitted", "reason": "expired"}

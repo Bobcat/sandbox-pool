@@ -147,11 +147,7 @@ def _stage(assets: Path, root: Path, work: Path, profile_name: str,
     _checked(libc.mount(b"tmpfs", os.fsencode(image), b"tmpfs", ctypes.c_ulong(_MS_NOSUID | _MS_NODEV),
                         image_size), "mount pinned profile image")
     bundle.stage_bundle(assets, scratch, profile_name)
-    if profile.has_program:
-        _mount_input(libc, work / "program", image / profile.program_name)
-    source = work / "input"
-    if source.exists() or not profile.has_program:
-        _mount_input(libc, source, image / profile.input_name)
+    _mount_input(libc, work / "program", image / profile.program_name)
     (scratch / "config.json").chmod(0o444)
     _checked(libc.mount(None, os.fsencode(image), None, ctypes.c_ulong(_MS_REMOUNT | _MS_RDONLY | _MS_NOSUID | _MS_NODEV),
                         None), "seal fixed image read-only")
@@ -267,15 +263,11 @@ def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
         except PermissionError:
             continue
         raise RuntimeError("Nested runtime can resolve a supervisor root")
-    profile = PROFILES[profile_name]
-    paths = (profile.program_name, profile.input_name)
-    for name in filter(None, paths):
-        path = _SCRATCH / "rootfs" / name
-        if path.exists() and os.statvfs(path).f_flag & _SEALED_STAT != _SEALED_STAT:
-            raise RuntimeError("Guest input is not sealed")
+    program = _SCRATCH / "rootfs" / PROFILES[profile_name].program_name
+    if os.statvfs(program).f_flag & _SEALED_STAT != _SEALED_STAT:
+        raise RuntimeError("Guest program is not sealed")
     # Keep gVisor thread counts within the configured CPU and PID limits.
-    cpus = 2 if profile.has_program else 1
-    os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:cpus]))
+    os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
     runtime = bundle.runtime_command(Path("/"), _SCRATCH)
     sentry = gvisor_lifecycle.create_checked(runtime, _SCRATCH, group, run_id, _PHASE_SECONDS)
     channel.sendall(_PID.pack(sentry))
