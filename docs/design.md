@@ -24,23 +24,20 @@ On one host, the pool listens on a Unix socket. It grants access to
 configured client accounts. Linux supplies the peer credentials that each
 side verifies. One connection carries one job. The client sends a bounded
 header with its run ID, profile, deadline, scheduling key, access class,
-required storage, program length and input length. Before queueing,
-the pool checks that the verified client account may request both the
-class and the profile. The client sends code followed by file bytes only
-after the pool confirms volatile staging for this job on the same socket.
+required storage and program length. Before queueing, the pool checks
+that the client account may request the class and profile. The client
+sends code only after the pool confirms volatile staging on that socket.
 Each client generates a fresh random run ID per job. The pool scopes IDs
 to the client account and refuses duplicate IDs among queued or active
 jobs. Each job returns its result over its own connection. If the socket
 closes during or after admission, the client reports the error and does
 not retry automatically.
-Python, Bash, CSV and MP3 inspection use the same socket. A pool on a
-separate machine can use an authenticated network transport for the same
-jobs and results.
 
-Define each profile's guest entry point, arguments, pinned image, input
-mounts and resource limits together. Bash starts directly in the guest
-with its own profile. The fixed CSV inspection script uses the same Python
-version as the Python image and includes only its required dependencies.
+Python and Bash use the same socket. A remote pool could use an
+authenticated network transport for the same jobs and results.
+
+Define each profile's guest entry point, pinned image, program path and
+resource limits together. Mount the program read-only in the guest.
 
 Apply the same checks to every profile. The launcher verifies the pinned
 Sentry executable, subordinate UID and GID mappings, job cgroup membership
@@ -50,24 +47,21 @@ expected unprivileged UID and GID, zero effective capabilities and the
 absence of home and GPU device mounts. The probe and the workload run
 under the same sandbox restrictions. If any check fails, stop the job.
 
-OmniChat checks that each input belongs to the requesting chat. The pool
-receives bytes, and chooses the sandbox paths. OmniChat owns chat history and
-publishes any downloads after checking ownership again.
-
 ### Deadlines
 
-OmniChat sends the time left in the tool or upload budget as integer
+OmniChat sends the time left in the tool budget as integer
 milliseconds in `timeout_ms` just before writing the header. It keeps its
 original monotonic deadline and closes the socket when that deadline
 passes. Sandbox Pool owns queue admission.
 
 The pool adds the received duration to its own monotonic clock once.
-Queueing, upload, execution, cleanup and reply delivery share that budget.
+The budget covers queueing, program transfer, execution, cleanup and
+reply delivery.
 The first local implementation accepts at most 300 seconds in the
 header and caps queue wait and execution separately. The client deadline
 also covers the time spent sending the header.
 
-Before admitting a job, check that enough time remains for input transfer,
+Before admitting a job, check that enough time remains for program transfer,
 startup, the profile's minimum useful runtime, cleanup and delivery of the
 result. Return `not_admitted: expired` if that time is gone. Recheck the
 budget for the remaining steps before launch. Cap execution at the smaller
@@ -87,10 +81,9 @@ queued job per key and eight total. A full queue returns
 and bounds the time and concurrent connections used for reading headers.
 Waiting jobs hold bounded headers in memory. Write an empty durable
 pending marker before creating the job directory. Verify the private
-tmpfs mounts and available space for both payloads before confirming
-[admission](local-pool.md#local-socket-contract). Enforce per-profile
-and total byte limits during transfer and discard partial input on expiry
-or disconnect.
+tmpfs mounts and available space for the program before confirming
+[admission](local-pool.md#local-socket-contract). Discard incomplete
+programs on expiry or disconnect.
 
 With two slots, consider only jobs within their applicable slot and byte
 limits. Prefer a key with fewer running jobs and break ties with the
@@ -136,9 +129,9 @@ actual guest exit code when available, stdout and stderr previews,
 per-stream truncation flags and a stop reason. Carry the exit code in
 the supervisor's outcome record. A nonzero exit includes both available
 previews. Report timeouts, cancellation and runtime failures independently
-of the exit code. CSV and MP3 inspection return typed results from their
-profiles. Keep launcher and runtime diagnostics on their own channel. Log
-run IDs, statuses and timings. Keep raw guest output out of operational logs.
+of the exit code. Keep launcher and runtime diagnostics on their own
+channel. Log run IDs, statuses and timings. Keep raw guest output out of
+operational logs.
 
 Start with a combined hard stop at 64 KiB of raw output bytes. Keep draining
 under that cap once a preview is full. If the hard cap stops the job, return
@@ -186,13 +179,10 @@ would reserve a slot for the whole reply, including the time between calls.
 
 ## Service verification
 
-**Acceptance.** Run Python, Bash, CSV inspection and MP3 inspection through
-the same socket. Verify that all four pass the common isolation checks.
-Compare the small CSV image against recorded results for the same fixtures,
-including a valid file, ragged rows, a BOM, quoted newlines, an oversized
-field, 10,001 rows, 129 columns and invalid UTF-8. Check empty uploads at the OmniChat API. Check that the fixed calculation
-returns `385`. Cover MP3 waiting behind an active code job in the local
-socket tests, and MP3 execution after cancellation in the live smoke.
+**Acceptance.** Run Python and Bash through the same socket. Verify both
+pass the common isolation checks and see fresh scratch directories. Check
+that the fixed calculation returns `385`. Queue Python behind Bash and
+run Bash after cancelling Python.
 
 Test Python and Bash for failure after a print, exit codes 40 and 41, a real
 timeout and an output stop. Test a final exception after long warnings,
@@ -201,17 +191,16 @@ limit and diagnostic separation. Record queue, execution and cleanup timings.
 
 Test FIFO ordering, multiple chats per guest, queue bounds and active
 duplicate IDs. Cover equal keys from different clients in a unit test.
-Check peer identity, input isolation, disconnect while queued or streaming
-input, timeout, cancellation and restart recovery. Verify deadline refusal
+Check peer identity, program isolation, disconnect while queued or sending
+code, timeout, cancellation and restart recovery. Verify deadline refusal
 at admission and before launch. Test timeout conversion with an injected
 monotonic clock.
 
 ## OmniChat verification
 
-Use the [local service guide](local-pool.md) to verify the service. In
-OmniChat, verify CSV upload and download, Python with a selected CSV,
-Bash stderr and exit codes, and cancellation and queue errors. Test MP3
-uploads on a local instance with transcription enabled.
+Follow the [local service guide](local-pool.md). Run both tools through
+the OmniChat client. Check stdout, stderr, exit codes, cancellation and
+queue errors.
 
 ## Additional execution slots
 

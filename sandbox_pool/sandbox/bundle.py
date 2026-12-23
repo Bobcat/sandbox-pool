@@ -8,7 +8,7 @@ import shutil
 import stat
 import tarfile
 
-from ..profiles import CHECK_GUEST, PROFILES, mp3
+from ..profiles import CHECK_GUEST, PROFILES
 
 
 RUNTIME_HASHES = {
@@ -90,8 +90,8 @@ def verify_profile_assets(assets: Path) -> None:
     with path.open("rb") as archive:
         if hashlib.file_digest(archive, "sha256").hexdigest() != PYTHON_LIBS_SHA256:
             raise RuntimeError("Pinned Python library archive does not match")
-    for name, digest in {**BASH_IMAGE_HASHES, "ffprobe": mp3.FFPROBE_SHA256}.items():
-        path = assets / name if name == "ffprobe" else assets / "image" / name
+    for name, digest in BASH_IMAGE_HASHES.items():
+        path = assets / "image" / name
         trusted_file(path)
         with path.open("rb") as asset:
             if hashlib.file_digest(asset, "sha256").hexdigest() != digest:
@@ -134,16 +134,8 @@ def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         target.chmod(0o555 if name.startswith(("usr/bin/", "lib")) else 0o444)
-    if profile_name == "python":
-        _stage_archive_libs(assets / PYTHON_LIBS_NAME, root)
-    if profile_name == "bash":
-        _stage_archive_libs(assets / PYTHON_LIBS_NAME, root, only=BASH_ARCHIVE_LIBS)
-    if profile_name == "mp3":
-        executable = root / "usr/bin/ffprobe"
-        shutil.copyfile(assets / "ffprobe", executable)
-        executable.chmod(0o555)
-    # CPython checks for this directory before starting every guest entry point.
-    # Minimal profiles need the directory even when they load no extensions.
+    _stage_archive_libs(assets / PYTHON_LIBS_NAME, root, only=BASH_ARCHIVE_LIBS if profile_name == "bash" else None)
+    # CPython also needs this directory in the minimal Bash image.
     (root / "usr/lib/python3.12/lib-dynload").mkdir(parents=True, exist_ok=True)
     for directory in ("proc", "tmp", "dev"):
         (root / directory).mkdir()

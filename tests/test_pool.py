@@ -13,22 +13,20 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from sandbox_pool import execution, ipc, recovery, server, storage
-from sandbox_pool.profiles import csv, mp3
+from sandbox_pool.profiles import PROFILES
 from sandbox_pool.server import Pool
 
 
-def header(key="guest", profile="bash", *, source="printf ok", size=0, timeout_ms=30_000):
-    body = {
+def header(key="guest", profile="bash", *, source="printf ok", timeout_ms=30_000):
+    return {
         "run_id": uuid.uuid4().hex,
         "profile": profile,
         "timeout_ms": timeout_ms,
         "fairness_key": key,
         "access": "local",
-        "input_size": size,
-        "program_size": len(source.encode()) if source is not None else 0,
+        "program_size": len(source.encode()),
         "storage": "volatile-v1",
     }
-    return body
 
 
 class ContractTests(unittest.TestCase):
@@ -39,15 +37,18 @@ class ContractTests(unittest.TestCase):
         clock.assert_called_once_with()
         self.assertEqual(ipc.parse_job(header(timeout_ms=0), 1000, clock=clock).deadline, 50)
 
-    def test_only_local_fixed_profiles_and_bounded_input_are_accepted(self):
+    def test_only_local_python_and_bash_programs_are_accepted(self):
+        self.assertEqual(set(PROFILES), {"python", "bash"})
+        for name in PROFILES:
+            job = ipc.parse_job(header(profile=name, source="é" * 2048), 1000)
+            self.assertEqual(job.program_size, ipc.MAX_PROGRAM)
         old_header = header()
         del old_header["timeout_ms"]
         old_header["deadline_utc_ms"] = 1_000_000_000
         cases = [
-            header(profile="mp3", source=None, size=0),
-            header(profile="csv", source=None, size=csv.MAX_BYTES + 1),
+            header(profile="unknown"),
+            {**header(), "input_size": 0},
             header(profile="python", source="é" * 2049),
-            header(profile="bash", size=True),
             header(timeout_ms=True),
             header(timeout_ms=-1),
             header(timeout_ms=ipc.MAX_TIMEOUT_MS + 1),
@@ -57,8 +58,7 @@ class ContractTests(unittest.TestCase):
             {**header(), "program": "printf legacy"},
             {**header(), "program_size": True},
             {**header(), "program_size": -1},
-            header(source=None),
-            header(profile="mp3", size=1),
+            header(source=""),
             {**header(), "access": "public"},
             {**header(), "run_id": "../anything"},
             {**header(), "mount": "/home"},
@@ -67,37 +67,26 @@ class ContractTests(unittest.TestCase):
             with self.subTest(profile=body["profile"]), self.assertRaises(ValueError):
                 ipc.parse_job(body, 1000)
 
-    def test_csv_and_mp3_return_typed_results(self):
-        self.assertEqual(execution.result_for("csv", (b"ready\n2 3\n", b""), 0, None),
-                         {"status": "ok", "rows": 2, "columns": 3})
-        self.assertEqual(execution.result_for("csv", (b"ready\ninvalid\n", b""), 0, None),
-                         {"status": "invalid_csv"})
-        data = b'ready\n{"format":{"format_name":"mp3","duration":"2.4"}}'
-        self.assertEqual(execution.result_for("mp3", (data, b""), 0, None),
-                         {"status": "ok", "duration_ms": 2400})
-        self.assertEqual(mp3.outcome(b"", 1), {"status": "invalid_mp3"})
-
     def test_exit_codes_and_timeout_are_distinct(self):
-        for profile in ("python", "bash"):
-            for code in (40, 41):
-                result = execution.result_for(profile, (b"ready\n0\n", b"error"), code, None)
-                self.assertEqual((result["status"], result["exit_code"], result["stderr"]),
-                                 ("exited", code, "error"))
-                self.assertEqual(result["stdout"], "0\n")
-        timeout = execution.result_for("bash", (b"ready\npartial", b""), None, "deadline")
+        for code in (40, 41):
+            result = execution.result_for((b"ready\n0\n", b"error"), code, None)
+            self.assertEqual((result["status"], result["exit_code"], result["stderr"]),
+                             ("exited", code, "error"))
+            self.assertEqual(result["stdout"], "0\n")
+        timeout = execution.result_for((b"ready\npartial", b""), None, "deadline")
         self.assertEqual((timeout["status"], timeout["stdout"], timeout["stop_reason"]),
                          ("stopped", "partial", "deadline"))
-        self.assertEqual(execution.result_for("python", (b"unverified", b"private"), None, None),
+        self.assertEqual(execution.result_for((b"unverified", b"private"), None, None),
                          {"status": "failed", "reason": "runtime_failed"})
 
     def test_host_failures_do_not_return_captured_output(self):
         for reason in ("runtime_failed", "killed", "memory_limit"):
-            result = execution.result_for("python", (b"ready\npartial", b"runtime diagnostic"), None, reason)
+            result = execution.result_for((b"ready\npartial", b"runtime diagnostic"), None, reason)
             self.assertEqual(result, {"status": "failed", "reason": reason})
 
     def test_output_limits_are_measured_after_normalization_and_keep_stderr_tail(self):
         result = execution.result_for(
-            "python", (b"ready\n" + b"\xff\x1b" * 10_000, b"warning\n" * 1000 + b"Error: failed\n"),
+            (b"ready\n" + b"\xff\x1b" * 10_000, b"warning\n" * 1000 + b"Error: failed\n"),
             None, "output_limit", 0,
         )
         self.assertLessEqual(len(result["stdout"].encode("utf-8")), execution.STDOUT_BYTES)
@@ -224,7 +213,7 @@ class StorageTests(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
-    def test_startup_removes_pending_upload_and_preserves_no_receipts(self):
+    def test_startup_removes_staged_program_and_preserves_no_receipts(self):
         with tempfile.TemporaryDirectory() as root:
             state = Path(root) / "state"
             self.enterContext(patch.object(storage, "RUNS", Path(root) / "volatile"))
@@ -237,7 +226,7 @@ class RecoveryTests(unittest.TestCase):
                 recovery.reserve(state, job_id)
                 staging = storage.RUNS / job_id
                 staging.mkdir(mode=0o700)
-                (staging / "input").write_bytes(b"unfinished")
+                (staging / "program").write_bytes(b"unfinished")
                 recovery.recover(state, unit)
                 self.assertEqual(list((state / "pending").iterdir()), [])
                 self.assertEqual(list(storage.RUNS.iterdir()), [])
@@ -300,8 +289,6 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("The test did not release its job")
             if stop.is_set():
                 self.cancelled.set()
-            if job.size:
-                self.assertEqual((storage.RUNS / job.run_id / "input").stat().st_size, job.size)
             return {"status": "exited", "exit_code": 0, "stdout": job.profile}
 
         def settle(job):
@@ -330,7 +317,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def request(self, record, *, program=b"printf ok"):
         reader, writer = await asyncio.open_unix_connection(self.socket)
         self.writers.append(writer)
-        if record["program_size"] and program is not None:
+        if program is not None:
             self.programs[reader] = (writer, program)
         await ipc.write_frame(writer, record, time.monotonic() + 2)
         return reader, writer
@@ -350,21 +337,22 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             while len(self.pool.queue) != size:
                 await asyncio.sleep(.01)
 
-    async def test_code_and_file_are_separate_and_only_in_volatile_staging(self):
-        source, payload = "print('é')", b"private input"
-        record = header(profile="python", source=source, size=len(payload))
+    async def test_program_is_staged_only_after_admission_in_volatile_storage(self):
+        source = "print('é')"
+        record = header(profile="python", source=source)
         reader, writer = await self.request(record, program=None)
         work = storage.RUNS / record["run_id"]
         self.assertEqual(await self.receive(reader),
                          {"run_id": work.name, "status": "admitted", "storage": "volatile-v1"})
         self.verify.assert_called_once_with(work)
         self.assertEqual(list(work.iterdir()), [])
-        writer.write(source.encode() + payload)
+        writer.write(source.encode())
         await writer.drain()
         self.assertTrue(await asyncio.to_thread(self.active_event.wait, 2))
-        for name, data in (("program", source.encode()), ("input", payload)):
-            self.assertEqual((work / name).read_bytes(), data)
-            self.assertEqual((work / name).stat().st_mode & 0o777, 0o444)
+        program = work / "program"
+        self.assertEqual(list(work.iterdir()), [program])
+        self.assertEqual(program.read_bytes(), source.encode())
+        self.assertEqual(program.stat().st_mode & 0o777, 0o444)
         self.assertEqual([p.relative_to(self.state) for p in self.state.rglob("*") if p.is_file()],
                          [Path("pending") / work.name])
         self.assertEqual((self.state / "pending" / work.name).read_bytes(), b"")
@@ -409,9 +397,9 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(storage.RUNS.iterdir()), [])
         self.assertEqual(list((self.state / "pending").iterdir()), [])
 
-    async def test_capacity_includes_separate_program_and_input_pages(self):
-        with patch.object(server.os, "statvfs", return_value=Mock(f_bavail=1, f_frsize=4096)):
-            await self.check_refusal_after_reservation(header(size=1), "input_capacity")
+    async def test_insufficient_program_space_refuses_admission(self):
+        with patch.object(server.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=4096)):
+            await self.check_refusal_after_reservation(header(), "input_capacity")
 
     async def test_verification_can_consume_the_remaining_admission_budget(self):
         with patch.object(server, "time") as clock:
@@ -437,11 +425,15 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.executions)
         self.assertEqual(list(storage.RUNS.iterdir()), [])
         self.assertEqual(list((self.state / "pending").iterdir()), [])
+        self.release_active.set()
+        next_reply, _ = await self.request(header())
+        self.assertEqual((await self.receive(next_reply))["status"], "admitted")
+        self.assertEqual((await self.receive(next_reply))["status"], "exited")
 
     async def test_one_slot_fifo_and_per_guest_queue_limit(self):
         first, _ = await self.request(header("a"))
         self.assertEqual((await self.receive(first))["status"], "admitted")
-        second, upload = await self.request(header("b", "mp3", source=None, size=3))
+        second, _ = await self.request(header("b", "python", source="print(1)"), program=b"print(1)")
         await self.queue_length(1)
         third, _ = await self.request(header("c"))
         await self.queue_length(2)
@@ -451,9 +443,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.release_active.set()
         self.assertEqual((await self.receive(first))["status"], "exited")
         self.assertEqual((await self.receive(second))["status"], "admitted")
-        upload.write(b"mp3")
-        await upload.drain()
-        self.assertEqual((await self.receive(second))["stdout"], "mp3")
+        self.assertEqual((await self.receive(second))["stdout"], "python")
         self.assertEqual((await self.receive(third))["status"], "admitted")
         self.assertEqual((await self.receive(third))["status"], "exited")
         self.assertEqual([job.key for job in self.executions], ["a", "b", "c"])
@@ -474,19 +464,6 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.receive(next_reply))["status"], "admitted")
         self.assertEqual((await self.receive(next_reply))["status"], "exited")
         self.assertEqual([job.key for job in self.executions], ["a", "c"])
-
-    async def test_interrupted_upload_is_cleaned_before_next_job(self):
-        first, upload = await self.request(header("a", "csv", source=None, size=100))
-        self.assertEqual((await self.receive(first))["status"], "admitted")
-        upload.write(b"not complete")
-        await upload.drain()
-        upload.close()
-        self.release_active.set()
-        next_reply, _ = await self.request(header("b"))
-        self.assertEqual((await self.receive(next_reply))["status"], "admitted")
-        self.assertEqual((await self.receive(next_reply))["status"], "exited")
-        self.assertEqual([job.key for job in self.executions], ["b"])
-        self.assertEqual(list((self.state / "pending").iterdir()), [])
 
     async def test_cleanup_failure_stops_admission(self):
         self.fail_cleanup = True
@@ -553,8 +530,8 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_encoded_reply_fits_limit(self):
         writer = Mock(drain=AsyncMock())
         result = execution.result_for(
-            "bash", (b"ready\n" + "é".encode() * execution.STDOUT_BYTES,
-                     "\U0001F600".encode() * execution.STDERR_BYTES), None, "output_limit"
+            (b"ready\n" + "é".encode() * execution.STDOUT_BYTES,
+             "\U0001F600".encode() * execution.STDERR_BYTES), None, "output_limit"
         )
         await ipc.write_frame(writer, {"run_id": uuid.uuid4().hex, **result}, time.monotonic() + 1)
         frame, = writer.write.call_args.args

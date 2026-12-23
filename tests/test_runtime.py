@@ -16,13 +16,12 @@ class RuntimeTests(TestCase):
         extension = "usr/lib/python3.12/lib-dynload/fixture.so"
         with TemporaryDirectory() as tmp:
             assets = Path(tmp)
-            (assets / "ffprobe").write_bytes(b"fixture")
             with tarfile.open(assets / bundle.PYTHON_LIBS_NAME, "w") as tar:
                 for name in sorted(libs | {extension, python_only_lib}):
                     member = tarfile.TarInfo(name)
                     member.size = 3
                     tar.addfile(member, io.BytesIO(b"lib"))
-            for profile in ("bash", "python", "csv", "mp3"):
+            for profile in ("bash", "python"):
                 work = assets / profile
                 root = work / "rootfs"
                 (root / "usr/bin").mkdir(parents=True)
@@ -30,7 +29,7 @@ class RuntimeTests(TestCase):
                     bundle.stage_bundle(assets, work, profile)
                 with self.subTest(profile=profile):
                     for name in libs:
-                        self.assertEqual((root / name).is_file(), profile in {"bash", "python"})
+                        self.assertTrue((root / name).is_file())
                     self.assertEqual((root / python_only_lib).is_file(), profile == "python")
                     directory = root / "usr/lib/python3.12/lib-dynload"
                     self.assertTrue(directory.is_dir())
