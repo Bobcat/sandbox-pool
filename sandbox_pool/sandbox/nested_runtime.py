@@ -13,8 +13,9 @@ import time
 from collections.abc import Callable
 from enum import StrEnum
 
+from .. import files
 from ..profiles import PROFILES
-from . import bundle, gvisor_lifecycle
+from . import bundle, collector, gvisor_lifecycle
 
 
 _SUBORDINATE_COUNT = 65536
@@ -52,6 +53,7 @@ class SetupPhase(StrEnum):
     CREATE_GVISOR = "create_gvisor"
     VERIFY_GVISOR = "verify_gvisor"
     RUN_GUEST = "run_guest"
+    COLLECT = "collect"
 
 
 def verify_outer_map(kind: str, account_name: str, account_id: int, protected_ids: set[int]) -> None:
@@ -100,7 +102,7 @@ def _mount_input(libc, source: Path, destination: Path) -> None:
 
 
 def _stage(assets: Path, root: Path, work: Path, profile_name: str,
-           launcher_mount: str, launcher_pid_ns: str, owner: int) -> None:
+           launcher_mount: str, launcher_pid_ns: str, owner: int) -> tuple[int, int]:
     profile = PROFILES[profile_name]
     if not launcher_mount or os.readlink("/proc/self/ns/mnt") == launcher_mount or os.geteuid() != 0:
         raise RuntimeError("Staging requires the separate RootlessKit mount namespace")
@@ -141,6 +143,21 @@ def _stage(assets: Path, root: Path, work: Path, profile_name: str,
     scratch = root / "job"
     _checked(libc.mount(b"tmpfs", os.fsencode(scratch), b"tmpfs", ctypes.c_ulong(_NOEXEC),
                         f"size=48m,mode=0700,uid={owner},gid={owner}".encode()), "mount private job scratch")
+    guest = owner + _SLOT_ID_COUNT - 1
+    # A full tree can also consume one partially filled page per file.
+    capacity = files.MAX_BYTES + files.MAX_ENTRIES * os.sysconf("SC_PAGE_SIZE")
+    for name in ("input", "output"):
+        mount = scratch / name
+        mount.mkdir()
+        options = f"size={capacity},nr_inodes=1024,mode=0755,uid={guest},gid={guest}".encode()
+        _checked(libc.mount(b"tmpfs", os.fsencode(mount), b"tmpfs", ctypes.c_ulong(_NOEXEC),
+                            options), f"mount {name} tree")
+        fs = os.statvfs(mount)
+        if fs.f_blocks * fs.f_frsize != capacity or fs.f_flag & _NOEXEC_STAT != _NOEXEC_STAT:
+            raise RuntimeError("Invalid tree mount")
+    usage = files.populate(work / "snapshot", scratch, guest)
+    _checked(libc.mount(None, os.fsencode(scratch / "input"), None, ctypes.c_ulong(_MS_REMOUNT | _SEALED),
+                        None), "seal input tree")
     image = scratch / "rootfs"
     image.mkdir(mode=0o755)
     image_size = f"size={profile.image_mib}m,mode=0755".encode()
@@ -151,6 +168,7 @@ def _stage(assets: Path, root: Path, work: Path, profile_name: str,
     (scratch / "config.json").chmod(0o444)
     _checked(libc.mount(None, os.fsencode(image), None, ctypes.c_ulong(_MS_REMOUNT | _MS_RDONLY | _MS_NOSUID | _MS_NODEV),
                         None), "seal fixed image read-only")
+    return usage
 
 
 def _enter_root(libc, root: Path, channel_fd: int) -> None:
@@ -263,6 +281,9 @@ def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
         except PermissionError:
             continue
         raise RuntimeError("Nested runtime can resolve a supervisor root")
+    if (os.statvfs(_SCRATCH / "input").f_flag & _SEALED_STAT != _SEALED_STAT
+            or os.statvfs(_SCRATCH / "output").f_flag & _SEALED_STAT != _NOEXEC_STAT):
+        raise RuntimeError("Unexpected sandbox file permissions")
     program = _SCRATCH / "rootfs" / PROFILES[profile_name].program_name
     if os.statvfs(program).f_flag & _SEALED_STAT != _SEALED_STAT:
         raise RuntimeError("Guest program is not sealed")
@@ -287,7 +308,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
     owner = 1
     limits = PROFILES[profile_name].limits
     report_phase(SetupPhase.STAGE_ROOT)
-    _stage(assets, _STAGED_ROOT, work, profile_name, launcher_mount, launcher_pid_ns, owner)
+    usage = _stage(assets, _STAGED_ROOT, work, profile_name, launcher_mount, launcher_pid_ns, owner)
     check_cancelled()
     protected = (*protected, group / "cgroup.procs", group.parent / "launcher" / "cgroup.procs",
                  *(group / control for control in limits))
@@ -333,6 +354,23 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
                 raise gvisor_lifecycle.GuestDeadline("Guest deadline expired")
             if kind != _COMPLETED:
                 raise RuntimeError("Unexpected guest outcome")
+            if 0 <= code <= 255:
+                report_phase(SetupPhase.COLLECT)
+                check_cancelled()
+                # Only RootlessKit's parent (hidden as 0), init and this supervisor may remain.
+                supervisors = {"0", "1", str(os.getpid())}
+                while set((group / "cgroup.procs").read_text().split()) - supervisors:
+                    check_cancelled()
+                    if time.monotonic() >= deadline:
+                        raise gvisor_lifecycle.GuestDeadline("Guest teardown timed out")
+                    time.sleep(.01)
+                output = _STAGED_ROOT / "job/output"
+                libc = ctypes.CDLL(None, use_errno=True)
+                _checked(libc.mount(None, os.fsencode(output), None,
+                                    ctypes.c_ulong(_MS_REMOUNT | _SEALED), None), "seal output tree")
+                if os.statvfs(output).f_flag & _SEALED_STAT != _SEALED_STAT:
+                    raise RuntimeError("Output tree is not sealed")
+                collector.collect(output, work, owner + _SLOT_ID_COUNT - 1, usage)
             return code
         finally:
             if not reaped:

@@ -8,7 +8,7 @@ import pwd
 import time
 import uuid
 
-from sandbox_pool import execution, ipc, storage
+from sandbox_pool import execution, files, ipc, storage
 
 
 SOCKET = Path("/run/sandbox-pool/pool.sock")
@@ -64,12 +64,12 @@ async def connected_pool():
 
 
 @asynccontextmanager
-async def job(profile: str, run: str, *, program: str, seconds: float):
+async def job(profile: str, run: str, *, program: str, seconds: float, snapshot: bytes = b""):
     deadline = time.monotonic() + seconds
     source = program.encode()
     request = {
         "run_id": run, "profile": profile, "access": "local", "fairness_key": "dc2-smoke",
-        "program_size": len(source), "storage": ipc.STORAGE,
+        "program_size": len(source), "files_size": len(snapshot), "storage": ipc.STORAGE,
     }
     async with asyncio.timeout_at(deadline), connected_pool() as (reader, writer):
         request["timeout_ms"] = max(0, int((deadline - time.monotonic()) * 1000))
@@ -78,16 +78,22 @@ async def job(profile: str, run: str, *, program: str, seconds: float):
         if admitted != {"run_id": run, "status": "admitted", "storage": ipc.STORAGE}:
             raise RuntimeError(f"{profile} was not admitted: {admitted.get('reason', 'unexpected response')}")
         writer.write(source)
+        writer.write(snapshot)
         await writer.drain()
         yield reader
 
 
-async def call(profile: str, *, program: str, seconds: float = 35, run: str | None = None) -> dict:
+async def call(profile: str, *, program: str, seconds: float = 35, run: str | None = None,
+               snapshot: bytes = b"") -> dict:
     run = run or uuid.uuid4().hex
-    async with job(profile, run, program=program, seconds=seconds) as reader:
+    async with job(profile, run, program=program, seconds=seconds, snapshot=snapshot) as reader:
         result = await ipc.read_frame(reader, ipc.MAX_REPLY)
         if result.pop("run_id", None) != run:
             raise RuntimeError("Mismatched job ID")
+        if result.get("status") == "exited" and "files_error" not in result:
+            size = result.pop("files_size")
+            require(type(size) is int and 0 <= size <= files.MAX_WIRE, "output size")
+            result["output"] = await reader.readexactly(size)
         return result
 
 
@@ -96,7 +102,67 @@ def require(condition: bool, stage: str) -> None:
         raise RuntimeError(f"Pool smoke failed at {stage}")
 
 
+def file_record(path: str, data: bytes | None = b"", stamp: int = 123456789) -> bytes:
+    name = path.encode()
+    return files.HEADER.pack(len(name), -1 if data is None else len(data), stamp) + name + (data or b"")
+
+
+async def check_files() -> None:
+    raw = file_record("input/Q&A.bin", b"raw\0\xff")
+    bash = await call("bash", snapshot=raw + file_record("output/old", b"remove"), program="""
+set -eu
+if touch '/input/Q&A.bin' 2>/dev/null || touch /input/new 2>/dev/null; then exit 8; fi
+cp '/input/Q&A.bin' /output/copy
+mv /output/copy '/output/é + 1'
+touch -d @123 '/output/é + 1'
+mkdir /output/folder
+rm /output/old
+touch /tmp/marker
+exit 1
+""")
+    require(bash.get("exit_code") == 1 and bash.get("output") and not bash["stderr"], "Bash file changes")
+    python = await call("python", snapshot=raw + bash["output"], program="""
+from pathlib import Path
+assert not Path('/tmp/marker').exists()
+original = Path('/input/Q&A.bin')
+assert original.stat().st_mtime_ns == 123456789
+try:
+    original.write_bytes(b'changed')
+except OSError:
+    pass
+else:
+    raise AssertionError('writable input')
+out = Path('/output')
+assert sorted(p.name for p in out.iterdir()) == ['folder', 'é + 1']
+copy = out / 'é + 1'
+assert copy.read_bytes() == original.read_bytes() == b'raw\\0\\xff'
+assert copy.stat().st_mtime_ns == 123000000000
+copy.unlink()
+(out / 'folder').rmdir()
+""")
+    require(python.get("exit_code") == 0 and python.get("output") == b"", "Python replacement tree")
+    partial = await call("python", program="""
+import os
+with open('/output/partial', 'wb') as f:
+    f.write(b'bytes')
+os.utime('/output/partial', ns=(0, 123456789))
+raise ValueError('fixed error')
+""")
+    require(partial.get("exit_code") == 1 and "fixed error" in partial["stderr"]
+            and partial.get("output") == file_record("output/partial", b"bytes"), "partial file on exception")
+    for action, reason in (("os.symlink('/input/Q&A.bin', '/output/link')", "invalid_tree"),
+                           ("open('/output/bad#name', 'w').close()", "invalid_tree"),
+                           ("open('/output/x', 'w').close(); os.chmod('/output/x', 0)", "unreadable"),
+                           (f"open('/output/big', 'wb').truncate({files.MAX_BYTES - 4})", "quota")):
+        result = await call("python", snapshot=raw + file_record("output/old", b"old"),
+                            program=f"import os\nos.unlink('/output/old')\n{action}\nprint('kept')")
+        require(result.get("exit_code") == 0 and result["stdout"] == "kept\n"
+                and result.get("files_error") == reason and "output" not in result, f"discard {reason}")
+    print("PASS read-only input, Bash to Python, mtime, empty replacement, partial write and discards")
+
+
 async def check_profiles() -> None:
+    await check_files()
     python = await call("python", program="print(sum(i * i for i in range(1, 11)))")
     require(python.get("exit_code") == 0 and python.get("stdout", "").strip() == "385", "Python")
     libraries = await call("python", program=(
@@ -137,9 +203,13 @@ async def check_profiles() -> None:
             and output["stderr"].replace(execution.GAP.decode(), "") == "b" * (
                 execution.STDERR_BYTES - len(execution.GAP)
             ), "combined output stop")
-    stopped = await call("python", program="import sys, time; print('before', file=sys.stderr); time.sleep(30)")
+    stopped = await call("python", program=(
+        "import sys, time; open('/output/partial', 'w').close(); print('before', file=sys.stderr); time.sleep(30)"
+    ))
     require(stopped.get("stop_reason") == "deadline" and stopped.get("exit_code") is None
             and stopped["stderr"] == "before\n", "timeout and stderr")
+    for result in (output, stopped):
+        require(not {"files_size", "files_error", "output"}.intersection(result), "no files after a stop")
     require((await call("bash", program="printf recovered")).get("stdout") == "recovered", "slot cleanup")
     print("PASS Python, Bash, scratch isolation, guest failure, output cap and timeout cleanup")
 

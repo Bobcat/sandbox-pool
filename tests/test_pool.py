@@ -12,9 +12,10 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
-from sandbox_pool import execution, ipc, recovery, server, storage
+from sandbox_pool import execution, files, ipc, recovery, server, storage
 from sandbox_pool.profiles import PROFILES
 from sandbox_pool.server import Pool
+from tests.live_smoke import file_record
 
 
 def header(key="guest", profile="bash", *, source="printf ok", timeout_ms=30_000):
@@ -25,6 +26,7 @@ def header(key="guest", profile="bash", *, source="printf ok", timeout_ms=30_000
         "fairness_key": key,
         "access": "local",
         "program_size": len(source.encode()),
+        "files_size": 0,
         "storage": "volatile-v1",
     }
 
@@ -48,6 +50,10 @@ class ContractTests(unittest.TestCase):
         cases = [
             header(profile="unknown"),
             {**header(), "input_size": 0},
+            {k: v for k, v in header().items() if k != "files_size"},
+            {**header(), "files_size": False},
+            {**header(), "files_size": -1},
+            {**header(), "files_size": files.MAX_WIRE + 1},
             header(profile="python", source="é" * 2049),
             header(timeout_ms=True),
             header(timeout_ms=-1),
@@ -289,6 +295,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("The test did not release its job")
             if stop.is_set():
                 self.cancelled.set()
+            (storage.RUNS / job.run_id / "returned").write_bytes(b"")
             return {"status": "exited", "exit_code": 0, "stdout": job.profile}
 
         def settle(job):
@@ -350,7 +357,8 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         self.assertTrue(await asyncio.to_thread(self.active_event.wait, 2))
         program = work / "program"
-        self.assertEqual(list(work.iterdir()), [program])
+        self.assertEqual(set(work.iterdir()), {program, work / "snapshot"})
+        self.assertEqual((work / "snapshot").read_bytes(), b"")
         self.assertEqual(program.read_bytes(), source.encode())
         self.assertEqual(program.stat().st_mode & 0o777, 0o444)
         self.assertEqual([p.relative_to(self.state) for p in self.state.rglob("*") if p.is_file()],
@@ -359,6 +367,79 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.release_active.set()
         self.assertEqual((await self.receive(reader))["status"], "exited")
         self.assertFalse(work.exists())
+
+    async def test_opaque_transfer_returns_complete_output_after_cleanup_on_exit_one(self):
+        snapshot = file_record("input/test", b"\0\xff") + file_record("output/old")
+        output = file_record("output/next", b"\xff\0" * server.CHUNK)
+
+        def execute(job, stop):
+            work = storage.RUNS / job.run_id
+            self.assertEqual((work / "snapshot").read_bytes(), snapshot)
+            self.assertEqual((work / "snapshot").stat().st_mode & 0o777, 0o400)
+            (work / "returned").write_bytes(output)
+            return execution.result_for((b"ready\nok", b"warning"), 1, None)
+
+        self.pool.execute = execute
+        request = {**header(), "files_size": len(snapshot)}
+        reader, _ = await self.request(request, program=b"printf ok" + snapshot)
+        self.assertEqual((await self.receive(reader))["status"], "admitted")
+        reply = await self.receive(reader)
+        self.assertFalse((storage.RUNS / request["run_id"]).exists())
+        self.assertEqual((reply["exit_code"], reply["stderr"], reply["files_size"]), (1, "warning", len(output)))
+        self.assertEqual(await reader.readexactly(len(output)), output)
+
+    async def test_discard_and_stop_never_send_a_partial_tree(self):
+        for stop in (None, "output_limit"):
+            def execute(job, cancelled):
+                work = storage.RUNS / job.run_id
+                (work / "collecting").write_bytes(b"unfinished")
+                (work / "discarded").write_text("quota")
+                return execution.result_for((b"ready\nkept", b""), None if stop else 1, stop)
+
+            self.pool.execute = execute
+            reader, _ = await self.request(header())
+            self.assertEqual((await self.receive(reader))["status"], "admitted")
+            reply = await self.receive(reader)
+            self.assertNotIn("files_size", reply)
+            self.assertEqual(reply.get("files_error"), None if stop else "quota")
+            self.assertEqual(reply["stdout"], "kept")
+            self.assertEqual(await reader.read(), b"")
+
+    async def test_bad_collector_record_discards_only_this_replacement(self):
+        def execute(job, stop):
+            (storage.RUNS / job.run_id / "returned").write_bytes(file_record("input/unexpected"))
+            return execution.result_for((b"ready\nkept", b""), 1, None)
+
+        self.pool.execute = execute
+        reader, _ = await self.request(header())
+        self.assertEqual((await self.receive(reader))["status"], "admitted")
+        reply = await self.receive(reader)
+        self.assertEqual((reply["files_error"], reply["exit_code"], reply["stdout"]), ("invalid_tree", 1, "kept"))
+        self.assertNotIn("files_size", reply)
+        self.assertFalse(self.pool.failed.is_set())
+
+    async def test_invalid_and_interrupted_snapshots_are_cleaned_before_launch(self):
+        snapshot = file_record("input/../escape")
+        for missing in (0, 1):
+            reader, writer = await self.request({**header(), "files_size": len(snapshot) + missing},
+                                                program=b"printf ok" + snapshot)
+            self.assertEqual((await self.receive(reader))["status"], "admitted")
+            if missing:
+                writer.close()
+            else:
+                self.assertEqual((await self.receive(reader))["reason"], "invalid")
+            await asyncio.wait_for(asyncio.gather(*self.pool.connections), 2)
+            self.assertFalse(self.pool.failed.is_set())
+            self.assertFalse(self.executions)
+            self.assertEqual(list(storage.RUNS.iterdir()), [])
+            self.assertEqual(list((self.state / "pending").iterdir()), [])
+
+    async def test_admission_reserves_space_for_both_directions_and_control_files(self):
+        request = {**header(), "files_size": files.MAX_WIRE}
+        required = request["program_size"] + 2 * files.MAX_WIRE + server.CONTROL_RESERVE
+        self.assertLess(required, 160 * 1024**2)
+        with patch.object(server.os, "statvfs", return_value=Mock(f_bavail=required - 1, f_frsize=1)):
+            await self.check_refusal_after_reservation(request, "input_capacity")
 
     async def test_recheck_before_each_admission_and_stop_on_unsafe_storage(self):
         self.release_active.set()

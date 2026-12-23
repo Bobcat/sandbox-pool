@@ -1,4 +1,5 @@
 import io
+import json
 import os
 from pathlib import Path
 import tarfile
@@ -35,6 +36,16 @@ class RuntimeTests(TestCase):
                       patch.object(bundle, "BASH_IMAGE_HASHES", dict.fromkeys(bash_only))):
                     bundle.stage_bundle(assets, work, profile)
                 with self.subTest(profile=profile):
+                    config = json.loads((work / "config.json").read_text())
+                    mounts = {m["destination"]: m for m in config["mounts"]}
+                    for path, mode in (("/input", "ro"), ("/output", "rw")):
+                        self.assertTrue((root / path[1:]).is_dir())
+                        self.assertEqual(mounts[path], {
+                            "destination": path, "source": "/job" + path, "type": "bind",
+                            "options": ["bind", mode, "nosuid", "nodev", "noexec"],
+                        })
+                    self.assertEqual(mounts["/tmp"]["type"], "tmpfs")
+                    self.assertIn("size=256k", mounts["/tmp"]["options"])
                     for name in libs:
                         self.assertTrue((root / name).is_file())
                     for name in bash_only:
