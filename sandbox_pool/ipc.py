@@ -32,6 +32,7 @@ class Job:
     key: str
     program_size: int
     files_size: int
+    public: bool
 
     @property
     def identity(self) -> tuple[int, str]:
@@ -71,7 +72,7 @@ async def read_frame(reader: asyncio.StreamReader, limit: int) -> dict:
 def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     received_at = clock()
     name = record.get("profile")
-    if not isinstance(name, str) or name not in PROFILES or record.get("access") != "local":
+    if not isinstance(name, str) or name not in PROFILES or record.get("access") not in ("local", "public"):
         raise ValueError("Profile or access class is unavailable")
     if record.keys() != FIELDS or record["storage"] != STORAGE or not valid_run_id(record["run_id"]):
         raise ValueError("Invalid job header")
@@ -85,7 +86,8 @@ def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     files_size = record["files_size"]
     if type(files_size) is not int or not 0 <= files_size <= MAX_WIRE:
         raise ValueError("Invalid snapshot size")
-    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length, files_size)
+    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length, files_size,
+               record["access"] == "public")
 
 
 async def write_frame(writer: asyncio.StreamWriter, record: dict, deadline: float) -> None:

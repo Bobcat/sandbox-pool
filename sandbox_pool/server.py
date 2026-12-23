@@ -14,6 +14,7 @@ from .sandbox.nested_runtime import SetupPhase
 
 MAX_CONNECTIONS = 16
 MAX_QUEUED = 8
+MAX_PUBLIC_QUEUED = MAX_QUEUED - 1
 QUEUE_SECONDS = 20
 HEADER_SECONDS = 1
 UPLOAD_SECONDS = 30
@@ -74,6 +75,8 @@ class Pool:
         if len(self.queue) >= MAX_QUEUED or any(
             job.uid == queued.uid and job.key == queued.key for queued, _ in self.queue
         ):
+            return "queue_full"
+        if job.public and sum(queued.public for queued, _ in self.queue) >= MAX_PUBLIC_QUEUED:
             return "queue_full"
         self.queue.append((job, admitted))
         self._advance()
