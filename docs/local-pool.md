@@ -135,7 +135,7 @@ Connect to `/run/sandbox-pool/pool.sock`. Both sides check the peer UID.
 Frames carry a four-byte network-order length followed by a UTF-8 JSON
 object. Each connection carries one job. Send a random 32-character
 lowercase hex `run_id`, a `profile` of `python` or `bash`, `timeout_ms` from
-0 to 300,000, a `fairness_key`, `access` set to `local`, `storage` set to
+0 to 300,000, a `fairness_key`, `access` set to `local` or `public`, `storage` set to
 `volatile-v1`, `program_size` in UTF-8 bytes and `files_size` in bytes
 (including file metadata, zero for an empty tree). The header accepts exactly
 these fields and at most 1,024 bytes. Programs must contain 1 to 4,096
@@ -143,6 +143,12 @@ bytes of UTF-8 code, with no NUL bytes and at least one non-whitespace
 character. Send the remaining time just before writing the header.
 The pool starts that budget on receipt. The client closes the connection
 when its own monotonic deadline passes.
+
+The authenticated OmniChat process chooses the access class and uses the
+server-side guest ID as the fairness key. The pool runs one job at a
+time. Both classes share a FIFO queue with eight places and one waiting job
+per guest. Public jobs can fill up to seven places, leaving room for local
+work. The same execution limits and isolation apply to both classes.
 
 Allow 25,000 ms at execution start to give a job the full 13 seconds
 for setup, execution and file collection, 11 seconds for stopping and

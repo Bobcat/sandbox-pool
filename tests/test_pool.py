@@ -39,11 +39,14 @@ class ContractTests(unittest.TestCase):
         clock.assert_called_once_with()
         self.assertEqual(ipc.parse_job(header(timeout_ms=0), 1000, clock=clock).deadline, 50)
 
-    def test_only_local_python_and_bash_programs_are_accepted(self):
+    def test_local_and_public_jobs_use_the_same_two_profiles_and_limits(self):
         self.assertEqual(set(PROFILES), {"python", "bash"})
         for name in PROFILES:
-            job = ipc.parse_job(header(profile=name, source="é" * 2048), 1000)
-            self.assertEqual(job.program_size, ipc.MAX_PROGRAM)
+            for access in ("local", "public"):
+                body = {**header(profile=name, source="é" * 2048), "access": access}
+                self.assertEqual(ipc.parse_job(body, 1000).program_size, ipc.MAX_PROGRAM)
+                with self.assertRaises(ValueError):
+                    ipc.parse_job({**body, "program_size": ipc.MAX_PROGRAM + 1}, 1000)
         old_header = header()
         del old_header["timeout_ms"]
         old_header["deadline_utc_ms"] = 1_000_000_000
@@ -65,7 +68,9 @@ class ContractTests(unittest.TestCase):
             {**header(), "program_size": True},
             {**header(), "program_size": -1},
             header(source=""),
-            {**header(), "access": "public"},
+            {**header(), "access": "other"},
+            {**header(), "access": []},
+            {k: v for k, v in header().items() if k != "access"},
             {**header(), "run_id": "../anything"},
             {**header(), "mount": "/home"},
         ]
@@ -575,6 +580,25 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.writers.append(writer)
         self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b"")
         self.assertEqual(list(self.executions), [])
+
+    async def test_public_guests_leave_room_for_local_work_in_the_same_fifo(self):
+        first, _ = await self.request({**header("active"), "access": "public"})
+        self.assertEqual((await self.receive(first))["status"], "admitted")
+        waiting = []
+        for index in range(server.MAX_PUBLIC_QUEUED):
+            reader, _ = await self.request({**header(f"guest-{index}"), "access": "public"})
+            waiting.append(reader)
+            await self.queue_length(index + 1)
+        refused, _ = await self.request({**header("another"), "access": "public"})
+        self.assertEqual((await self.receive(refused))["reason"], "queue_full")
+        local, _ = await self.request(header("local"))
+        await self.queue_length(len(waiting) + 1)
+        self.release_active.set()
+        self.assertEqual((await self.receive(first))["status"], "exited")
+        for reader in [*waiting, local]:
+            self.assertEqual((await self.receive(reader))["status"], "admitted")
+            self.assertEqual((await self.receive(reader))["status"], "exited")
+        self.assertEqual(self.executions[-1].key, "local")
 
     async def test_full_global_queue_rejects_another_guest(self):
         first, _ = await self.request(header("active"))
