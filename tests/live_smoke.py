@@ -161,6 +161,24 @@ raise ValueError('fixed error')
     print("PASS read-only input, Bash to Python, mtime, empty replacement, partial write and discards")
 
 
+def text_pdf() -> bytes:
+    text = b"BT /F1 12 Tf 25 100 Td (Sandbox PDF) Tj ET"
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(text), text),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    )
+    pdf = b"%PDF-1.4\n"
+    xref = b"xref\n0 6\n0000000000 65535 f \n"
+    for number, obj in enumerate(objects, 1):
+        xref += b"%010d 00000 n \n" % len(pdf)
+        pdf += b"%d 0 obj\n%s\nendobj\n" % (number, obj)
+    return pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(pdf)
+
+
 async def check_profiles() -> None:
     await check_files()
     python = await call("python", program="print(sum(i * i for i in range(1, 11)))")
@@ -170,6 +188,11 @@ async def check_profiles() -> None:
         "print(pandas.Series(numpy.array([3, 4])).sum())\n"
     ))
     require(libraries.get("exit_code") == 0 and libraries.get("stdout", "").strip() == "7", "Python libraries")
+    pdf = await call("python", snapshot=file_record("input/read.pdf", text_pdf()), program=(
+        "from pypdf import PdfReader\n"
+        "print(PdfReader('/input/read.pdf').pages[0].extract_text())\n"
+    ))
+    require(pdf.get("exit_code") == 0 and pdf["stdout"].strip() == "Sandbox PDF", "PDF text extraction")
     for code in (40, 41):
         bash = await call("bash", program=f"printf 'out\\n'; printf 'err\\n' >&2; exit {code}")
         require((bash.get("exit_code"), bash.get("stdout"), bash.get("stderr")) == (code, "out\n", "err\n"),

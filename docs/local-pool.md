@@ -46,9 +46,22 @@ PYTHON
 ```
 
 Install these files alongside the base image as root-owned regular files
-with mode `0444`. Keep the existing pinned `python-libs.tar`. It supplies
-`libcrypto.so.3` for `sort` as well as the Bash and awk terminal libraries.
-Run the live checks before advertising the new commands in OmniChat.
+with mode `0444`. Build `python-libs.tar` as a regular user with Python
+3.12 and the pinned Ubuntu packages. The archive includes NumPy, pandas
+and pypdf. It also supplies `libcrypto.so.3` for `sort` and the Bash and
+awk terminal libraries.
+
+```bash
+python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
+    -r sandbox_pool/python-packages.lock -d "$build_dir/wheels"
+python3 -B -m sandbox_pool.build_python_image "$build_dir/wheels" "$build_dir/python-libs.tar"
+sha256sum "$build_dir/python-libs.tar"
+```
+
+Check the digest against `PYTHON_LIBS_SHA256` in
+[`bundle.py`](../sandbox_pool/sandbox/bundle.py). Install the matching
+launcher and archive together. Run the live checks before advertising a
+new library or command in OmniChat.
 
 The systemd unit expects a dedicated `sandbox-pool` account with its own
 65,536 subordinate UIDs and GIDs and no supplementary groups. Set
@@ -110,10 +123,10 @@ python3 -B -m tests.live_smoke --lifecycle
 
 The first suite exercises all 25 additional Bash utilities in guest
 `/tmp/`, including recursive globs and a JSON query. It checks Python
-libraries, scratch isolation, the combined output cap and partial output
-on a guest exception. It passes Bash output into Python and checks input
-permissions, file bytes, modification times, deletions and rejection of
-links, invalid names and oversized replacements.
+libraries, PDF text extraction, scratch isolation, the combined output
+cap and partial output on a guest exception. It passes Bash output into
+Python and checks input permissions, file bytes, modification times,
+deletions and rejection of links, invalid names and oversized replacements.
 Runtime components share the guest's stderr pipe. The Bash exit and
 Python timeout cases require that only the expected guest stderr is
 returned. Setup failures, host signals and cgroup memory kills return
