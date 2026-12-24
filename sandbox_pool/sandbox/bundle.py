@@ -80,7 +80,7 @@ BASH_IMAGE_HASHES = {
     "lib/x86_64-linux-gnu/libsigsegv.so.2": "deb2b527b15164aba628af4279dadc9a86d8870b7e5adb9cbcd24de44110c3b7",
 }
 PYTHON_LIBS_NAME = "python-libs.tar"
-PYTHON_LIBS_SHA256 = "8869e6d027e6140a771f563cb38b17a8689769d5df6735262a787a28ee3d0417"
+PYTHON_LIBS_SHA256 = "15da084a61d9094b5de08c144402dbce26af29ec45d331b6c358d13b82f13f4c"
 # Bash, awk and sort share these libraries with Python.
 BASH_ARCHIVE_LIBS = frozenset({
     "lib/x86_64-linux-gnu/libcrypto.so.3",
