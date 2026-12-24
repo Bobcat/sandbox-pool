@@ -46,10 +46,16 @@ PYTHON
 ```
 
 Install these files alongside the base image as root-owned regular files
-with mode `0444`. Build `python-libs.tar` as a regular user with Python
-3.12 and the pinned Ubuntu packages. The archive includes NumPy, pandas
+with mode `0444`. The `python-libs.tar` archive includes NumPy, pandas
 and pypdf. It also supplies `libcrypto.so.3` for `sort` and the Bash and
 awk terminal libraries.
+
+A rebuild requires the exact versions in
+[`python-system-packages.lock`](../sandbox_pool/python-system-packages.lock),
+including the Ubuntu patch level of Python 3.12. On a host with newer
+packages, reuse a verified archive that matches the launcher’s
+`PYTHON_LIBS_SHA256`. If none is available, run the following commands
+as a regular user on a build host with the pinned versions.
 
 ```bash
 python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
