@@ -5,7 +5,7 @@ from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sandbox_pool.sandbox import bundle, gvisor_lifecycle, nested_runtime
 
@@ -54,6 +54,27 @@ class RuntimeTests(TestCase):
                     directory = root / "usr/lib/python3.12/lib-dynload"
                     self.assertTrue(directory.is_dir())
                     self.assertEqual(list(directory.iterdir()), [root / extension] if profile == "python" else [])
+
+    def test_nested_worker_rechecks_absence_size_and_seals_before_gvisor(self):
+        for profile in ("bash", "python"):
+            with TemporaryDirectory() as tmp, patch.object(os, "statvfs") as flags:
+                root = Path(tmp)
+                sealed = nested_runtime._SEALED_STAT
+                flags.return_value = Mock(f_flag=sealed)
+                nested_runtime._verify_inputs(root, profile, 0)
+                with self.assertRaises(FileNotFoundError):
+                    nested_runtime._verify_inputs(root, profile, 2)
+                chat = root / "chat.json"
+                chat.write_bytes(b"{}")
+                nested_runtime._verify_inputs(root, profile, 2)
+                self.assertEqual(flags.call_args.args, (chat,))
+                for size in (0, 1, 3):
+                    with self.assertRaises(RuntimeError):
+                        nested_runtime._verify_inputs(root, profile, size)
+                for flag in (os.ST_RDONLY, os.ST_NOEXEC, os.ST_NOSUID, os.ST_NODEV):
+                    flags.side_effect = [Mock(f_flag=sealed), Mock(f_flag=sealed ^ flag)]
+                    with self.assertRaisesRegex(RuntimeError, "Invalid chat mount"):
+                        nested_runtime._verify_inputs(root, profile, 2)
 
     def test_incomplete_bash_library_set_fails_before_launch(self):
         with TemporaryDirectory() as tmp:

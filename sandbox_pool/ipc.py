@@ -15,12 +15,13 @@ from .profiles import PROFILES
 FRAME = struct.Struct("!I")
 PEER = struct.Struct("=iII")
 MAX_HEADER = 1024
-STORAGE = "volatile-v1"
+STORAGE = "volatile-v2"
+MAX_CHAT = 8 << 20
 MAX_REPLY = 6 * (16 * 1024 + 4 * 1024) + 2048
 MAX_PROGRAM = 4096
 MAX_TIMEOUT_MS = 300_000
 TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
-FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "program_size", "files_size", "storage"}
+FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "program_size", "files_size", "chat_size", "storage"}
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class Job:
     key: str
     program_size: int
     files_size: int
+    chat_size: int
     public: bool
 
     @property
@@ -86,7 +88,10 @@ def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     files_size = record["files_size"]
     if type(files_size) is not int or not 0 <= files_size <= MAX_WIRE:
         raise ValueError("Invalid snapshot size")
-    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length, files_size,
+    chat_size = record["chat_size"]
+    if type(chat_size) is not int or not 0 <= chat_size <= MAX_CHAT:
+        raise ValueError("Invalid chat size")
+    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length, files_size, chat_size,
                record["access"] == "public")
 
 

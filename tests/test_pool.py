@@ -27,7 +27,8 @@ def header(key="guest", profile="bash", *, source="printf ok", timeout_ms=30_000
         "access": "local",
         "program_size": len(source.encode()),
         "files_size": 0,
-        "storage": "volatile-v1",
+        "chat_size": 0,
+        "storage": "volatile-v2",
     }
 
 
@@ -54,6 +55,9 @@ class ContractTests(unittest.TestCase):
             header(profile="unknown"),
             {**header(), "input_size": 0},
             {k: v for k, v in header().items() if k != "files_size"},
+            {**header(), "storage": "volatile-v1"},
+            {k: v for k, v in header().items() if k != "chat_size"},
+            *({**header(), "chat_size": bad} for bad in (False, None, -1, 0.1, ipc.MAX_CHAT + 1)),
             {**header(), "files_size": False},
             {**header(), "files_size": -1},
             {**header(), "files_size": files.MAX_WIRE + 1},
@@ -337,7 +341,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def receive(self, reader):
         reply = await asyncio.wait_for(ipc.read_frame(reader, ipc.MAX_REPLY), 2)
         if reply["status"] == "admitted":
-            self.assertEqual(reply["storage"], "volatile-v1")
+            self.assertEqual(reply["storage"], "volatile-v2")
             if reader in self.programs:
                 writer, program = self.programs.pop(reader)
                 writer.write(program)
@@ -355,7 +359,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         reader, writer = await self.request(record, program=None)
         work = storage.RUNS / record["run_id"]
         self.assertEqual(await self.receive(reader),
-                         {"run_id": work.name, "status": "admitted", "storage": "volatile-v1"})
+                         {"run_id": work.name, "status": "admitted", "storage": "volatile-v2"})
         self.verify.assert_called_once_with(work)
         self.assertEqual(list(work.iterdir()), [])
         writer.write(source.encode())
@@ -423,6 +427,40 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("files_size", reply)
         self.assertFalse(self.pool.failed.is_set())
 
+    async def test_chat_is_separate_from_uploads_and_disappears_before_reply(self):
+        tree = file_record("input/chat.json", b"upload")
+        chat = b"{}" + b" " * (ipc.MAX_CHAT - 2)
+        for profile in ("python", "bash"):
+            request = {**header(profile=profile), "files_size": len(tree), "chat_size": len(chat)}
+            work = storage.RUNS / request["run_id"]
+
+            def execute(job, stop):
+                self.assertEqual((work / "snapshot").read_bytes(), tree)
+                self.assertEqual((work / "chat.json").stat().st_mode & 0o777, 0o444)
+                self.assertEqual((work / "chat.json").read_bytes(), chat)
+                (work / "returned").write_bytes(b"")
+                return execution.result_for((b"ready\nok", b""), 0, None)
+
+            self.pool.execute = execute
+            reader, writer = await self.request(request, program=None)
+            self.assertEqual((await self.receive(reader))["status"], "admitted")
+            self.assertEqual(list(work.iterdir()), [])
+            writer.write(b"printf ok" + tree + chat)
+            await writer.drain()
+            self.assertEqual((await self.receive(reader))["files_size"], 0)
+            self.assertFalse(work.exists())
+
+    async def test_disconnect_during_chat_transfer_discards_the_incomplete_job(self):
+        reader, writer = await self.request({**header(), "chat_size": ipc.MAX_CHAT},
+                                            program=b"printf ok" + b"x" * (server.CHUNK + 1))
+        self.assertEqual((await self.receive(reader))["status"], "admitted")
+        writer.close()
+        await asyncio.wait_for(asyncio.gather(*self.pool.connections), 2)
+        self.assertFalse(self.executions)
+        self.assertFalse(self.pool.failed.is_set())
+        self.assertEqual(list(storage.RUNS.iterdir()), [])
+        self.assertEqual(list((self.state / "pending").iterdir()), [])
+
     async def test_invalid_and_interrupted_snapshots_are_cleaned_before_launch(self):
         snapshot = file_record("input/../escape")
         for missing in (0, 1):
@@ -440,8 +478,8 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list((self.state / "pending").iterdir()), [])
 
     async def test_admission_reserves_space_for_both_directions_and_control_files(self):
-        request = {**header(), "files_size": files.MAX_WIRE}
-        required = request["program_size"] + 2 * files.MAX_WIRE + server.CONTROL_RESERVE
+        request = {**header(), "files_size": files.MAX_WIRE, "chat_size": ipc.MAX_CHAT}
+        required = request["program_size"] + 2 * files.MAX_WIRE + ipc.MAX_CHAT + server.CONTROL_RESERVE
         self.assertLess(required, 160 * 1024**2)
         with patch.object(server.os, "statvfs", return_value=Mock(f_bavail=required - 1, f_frsize=1)):
             await self.check_refusal_after_reservation(request, "input_capacity")
