@@ -134,6 +134,7 @@ def execute(assets: Path, unit: Path, job: Job, app_uid: int,
 
     command = [*PYTHON, str(assets / "launcher.pyz"), "attach", job.run_id, job.profile, str(deadline)]
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SANDBOX_POOL_APP_UID": str(app_uid),
+           "SANDBOX_POOL_CHAT_SIZE": str(job.chat_size),
            "SANDBOX_POOL_LAUNCHER_MOUNT_NS": os.readlink("/proc/self/ns/mnt"),
            "SANDBOX_POOL_LAUNCHER_PID_NS": os.readlink("/proc/self/ns/pid")}
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

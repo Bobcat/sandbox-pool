@@ -147,14 +147,19 @@ class Pool:
             with (work / "program").open("xb") as target:
                 target.write(program)
             (work / "program").chmod(0o444)
+
+            async def receive(path: Path, remaining: int, mode: int) -> None:
+                with path.open("xb") as target:
+                    while remaining:
+                        data = await reader.readexactly(min(remaining, CHUNK))
+                        target.write(data)
+                        remaining -= len(data)
+                path.chmod(mode)
+
             snapshot = work / "snapshot"
-            with snapshot.open("xb") as target:
-                remaining = job.files_size
-                while remaining:
-                    data = await reader.readexactly(min(remaining, CHUNK))
-                    target.write(data)
-                    remaining -= len(data)
-            snapshot.chmod(0o400)
+            await receive(snapshot, job.files_size, 0o400)
+            if job.chat_size:
+                await receive(work / "chat.json", job.chat_size, 0o444)
             count = size = 0
             with snapshot.open("rb") as source:
                 for path, length, _ in files.records(source):
@@ -181,7 +186,7 @@ class Pool:
             work.mkdir(mode=0o700)
             storage.verify(work)
             fs = os.statvfs(work)
-            required = job.program_size + job.files_size + files.MAX_WIRE + CONTROL_RESERVE
+            required = job.program_size + job.files_size + job.chat_size + files.MAX_WIRE + CONTROL_RESERVE
             if required > fs.f_bavail * fs.f_frsize:
                 result = {"status": "not_admitted", "reason": "input_capacity"}
             elif job.deadline - time.monotonic() < MIN_REMAINING:

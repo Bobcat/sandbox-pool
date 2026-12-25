@@ -102,7 +102,7 @@ def _mount_input(libc, source: Path, destination: Path) -> None:
 
 
 def _stage(assets: Path, root: Path, work: Path, profile_name: str,
-           launcher_mount: str, launcher_pid_ns: str, owner: int) -> tuple[int, int]:
+           launcher_mount: str, launcher_pid_ns: str, owner: int, chat_size: int) -> tuple[int, int]:
     profile = PROFILES[profile_name]
     if not launcher_mount or os.readlink("/proc/self/ns/mnt") == launcher_mount or os.geteuid() != 0:
         raise RuntimeError("Staging requires the separate RootlessKit mount namespace")
@@ -165,6 +165,8 @@ def _stage(assets: Path, root: Path, work: Path, profile_name: str,
                         image_size), "mount pinned profile image")
     bundle.stage_bundle(assets, scratch, profile_name)
     _mount_input(libc, work / "program", image / profile.program_name)
+    if chat_size:
+        _mount_input(libc, work / "chat.json", image / "chat.json")
     (scratch / "config.json").chmod(0o444)
     _checked(libc.mount(None, os.fsencode(image), None, ctypes.c_ulong(_MS_REMOUNT | _MS_RDONLY | _MS_NOSUID | _MS_NODEV),
                         None), "seal fixed image read-only")
@@ -250,8 +252,20 @@ def _wait_for_runtime_members(group: Path, sentry_pid: int, owner: int,
             time.sleep(min(.025, remaining))
 
 
+def _verify_inputs(image: Path, profile_name: str, chat_size: int) -> None:
+    program = image / PROFILES[profile_name].program_name
+    if os.statvfs(program).f_flag & _SEALED_STAT != _SEALED_STAT:
+        raise RuntimeError("Guest program is not sealed")
+    chat = image / "chat.json"
+    if chat_size:
+        if chat.stat().st_size != chat_size or os.statvfs(chat).f_flag & _SEALED_STAT != _SEALED_STAT:
+            raise RuntimeError("Invalid chat mount")
+    elif os.path.lexists(chat):
+        raise RuntimeError("Unexpected chat mount")
+
+
 def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
-            protected: tuple[Path, ...], profile_name: str, deadline: float) -> None:
+            protected: tuple[Path, ...], profile_name: str, deadline: float, chat_size: int) -> None:
     outer_ipc = os.readlink("/proc/self/ns/ipc")
     supervisor_pid = os.getppid()
     libc = ctypes.CDLL(None, use_errno=True)
@@ -284,9 +298,7 @@ def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
     if (os.statvfs(_SCRATCH / "input").f_flag & _SEALED_STAT != _SEALED_STAT
             or os.statvfs(_SCRATCH / "output").f_flag & _SEALED_STAT != _NOEXEC_STAT):
         raise RuntimeError("Unexpected sandbox file permissions")
-    program = _SCRATCH / "rootfs" / PROFILES[profile_name].program_name
-    if os.statvfs(program).f_flag & _SEALED_STAT != _SEALED_STAT:
-        raise RuntimeError("Guest program is not sealed")
+    _verify_inputs(_SCRATCH / "rootfs", profile_name, chat_size)
     # Keep gVisor thread counts within the configured CPU and PID limits.
     os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
     runtime = bundle.runtime_command(Path("/"), _SCRATCH)
@@ -308,7 +320,8 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
     owner = 1
     limits = PROFILES[profile_name].limits
     report_phase(SetupPhase.STAGE_ROOT)
-    usage = _stage(assets, _STAGED_ROOT, work, profile_name, launcher_mount, launcher_pid_ns, owner)
+    chat_size = int(os.environ["SANDBOX_POOL_CHAT_SIZE"])
+    usage = _stage(assets, _STAGED_ROOT, work, profile_name, launcher_mount, launcher_pid_ns, owner, chat_size)
     check_cancelled()
     protected = (*protected, group / "cgroup.procs", group.parent / "launcher" / "cgroup.procs",
                  *(group / control for control in limits))
@@ -319,7 +332,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
         if pid == 0:
             supervisor.close()
             try:
-                _worker(worker, _STAGED_ROOT, group, run_id, protected, profile_name, deadline)
+                _worker(worker, _STAGED_ROOT, group, run_id, protected, profile_name, deadline, chat_size)
             except BaseException:
                 os._exit(1)
             os._exit(0)

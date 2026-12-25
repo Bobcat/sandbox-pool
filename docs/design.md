@@ -24,8 +24,8 @@ On one host, the pool listens on a Unix socket. It grants access to
 configured client accounts. Linux supplies the peer credentials that each
 side verifies. One connection carries one job. The client sends a bounded
 header with its run ID, profile, deadline, scheduling key, access class,
-required storage, program length and file transfer length. The pool checks
-the account's access to the class and profile before queueing. The client
+required storage and the byte lengths of the program, file records and
+chat. The pool checks the account's access to the class and profile before queueing. The client
 sends code and files once the pool confirms volatile staging on that socket.
 Each client generates a fresh random run ID per job. The pool scopes IDs
 to the client account and refuses duplicate IDs among queued or active
@@ -81,8 +81,8 @@ queued job per key and eight total. A full queue returns
 and bounds the time and concurrent connections used for reading headers.
 Waiting jobs hold bounded headers in memory. Write an empty durable
 pending marker before creating the job directory. Verify the private
-tmpfs mounts and space for the program, both file transfers and control
-files before confirming [admission](local-pool.md#local-socket-contract).
+tmpfs mounts and space for the program, both file transfers, the optional
+chat and control files before confirming [admission](local-pool.md#local-socket-contract).
 Discard incomplete transfers on expiry or disconnect.
 
 With two slots, consider only jobs within their applicable slot and byte
@@ -152,6 +152,13 @@ The supervisor populates fresh, bounded mounts before starting gVisor.
 It seals `/input/` read-only and leaves `/output/` writable. Each mount
 allows 64 MiB plus one page per permitted entry for partial pages.
 Guest `/tmp/` holds 256 KiB and disappears after the call.
+
+An optional `/chat.json` uses the same sealed file mount as the program.
+The pool treats its contents as opaque bytes. The nested worker checks
+the declared size and read-only, noexec, nodev and nosuid flags before
+starting gVisor. A job that declares zero bytes must have no such mount.
+The separate 8 MiB allowance leaves the file trees and their quotas intact.
+An upload named `chat.json` remains at `/input/chat.json`.
 
 After a normal exit, including a nonzero exit, the supervisor waits for
 all workload processes to leave the job cgroup and seals `/output/`
