@@ -131,7 +131,7 @@ python3 -B -m tests.live_smoke --lifecycle
 ```
 
 The first suite checks a full 8 MiB read-only chat beside a 64 MiB
-upload called `chat.json` in both profiles. It checks that a subsequent
+upload called `chat.json`. It checks that a subsequent
 job without a chat sees no file at `/chat.json`.
 It exercises all 25 additional Bash utilities in guest
 `/tmp/`, including recursive globs and a JSON query. It checks Python
@@ -152,34 +152,28 @@ pending marker. Check the service journal for `job=<id> recovered`
 followed by `Sandbox Pool ready` after the forced crash. Record
 `cleanup_ms` for the output stop, timeout and memory-limit cases before
 adjusting the ten-second cgroup cleanup allowance. The local socket tests
-verify that Python and Bash share one queue.
+check admission, queue fairness and cleanup for local and public jobs.
 
-### Local Bash evaluation
+### Bash with Python
 
-This evaluation build adds `bash_python` for local tests only. Keep the
-regular OmniChat client on `bash` and `python`. The candidate combines the
-verified Bash utilities and full Python archive in a 256 MiB image.
-`python3` runs CPython 3.12 with NumPy, pandas and pypdf. OpenBLAS and
-OpenMP default to one thread. Bash returns ordinary Python tracebacks
-within the existing stderr limit.
+Every job starts Bash with the verified utilities and the full Python
+archive in a 256 MiB image. `python3` runs CPython 3.12 with NumPy,
+pandas and pypdf. OpenBLAS and OpenMP default to one thread. Python
+exceptions produce ordinary tracebacks within the stderr limit.
 
-After the live checks, run `sudo -v` and then `python3 -B -m tests.eval_bash`
-as the app account while the pool is idle. The test reads the service
-journal as the app account and uses `sudo -n -u sandbox-pool` to read
-three counters in the private job cgroup. It checks imports, a matrix product, observed
-memory and PID peaks, file access, replacement, tracebacks, output stops
-and slot recovery. It then measures 30 runs each of `ls /input` in both
-shells and package imports in both Python environments. For total time
-and the pool's `queue_ms`, it reports the first sample separately and
-the median and nearest-rank p95 of the remaining 29.
+Update the launcher and the client together. The pool rejects the old
+`python` and `bash` profiles before admission. Confirm the new environment
+is allowed for each deployment before enabling it in OmniChat with
+`OMNICHAT_BASH_PYTHON=1`. Public access still requires
+`OMNICHAT_PUBLIC_FILES=1` and a local model. Temporary Chat also requires
+`temporary_chat.bash_python`.
 
 ## Local socket contract
 
 Connect to `/run/sandbox-pool/pool.sock`. Both sides check the peer UID.
 Frames carry a four-byte network-order length followed by a UTF-8 JSON
 object. Each connection carries one job. Send a random 32-character
-lowercase hex `run_id`, a `profile` of `python`, `bash` or the local-only
-`bash_python` evaluation profile, `timeout_ms` from
+lowercase hex `run_id`, a `profile` of `bash_python`, `timeout_ms` from
 0 to 300,000, a `fairness_key`, `access` set to `local` or `public`, `storage` set to
 `volatile-v2` and three integer byte counts.
 
@@ -189,7 +183,7 @@ lowercase hex `run_id`, a `profile` of `python`, `bash` or the local-only
   Zero means the file is absent. Send the field even when disabled.
 
 The header accepts exactly these fields and at most 1,024 bytes.
-All profiles accept 1 to 20,480 bytes (20 KiB) of UTF-8 code.
+Bash accepts 1 to 20,480 bytes (20 KiB) of UTF-8 code.
 Programs must contain no NUL bytes and at least one non-whitespace
 character. Send the remaining time just before writing the header.
 The pool starts that budget on receipt. The client closes the connection
@@ -219,8 +213,8 @@ of chat data, in that order. Close the socket without sending any payload
 if admission is missing or incompatible.
 A `not_admitted` reply carries a reason such as `expired` or `queue_full`.
 Invalid jobs with a valid `run_id` receive `not_admitted: invalid`.
-The final frame arrives after cleanup and includes the same run ID. Python
-and Bash return bounded stdout and stderr, truncation flags, the exit code
+The final frame arrives after cleanup and includes the same run ID. Bash
+returns bounded stdout and stderr, truncation flags, the exit code
 when available and a stop reason. A host signal or cgroup memory kill
 returns a failed result with reason `killed` or `memory_limit`. These
 results carry no output or guest exit code.

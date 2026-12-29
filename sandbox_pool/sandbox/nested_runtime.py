@@ -1,4 +1,4 @@
-"""Run each profile under subordinate IDs outside the supervisor and other profile."""
+"""Run the guest under subordinate IDs outside the supervisor."""
 
 import ctypes
 import errno
@@ -14,7 +14,7 @@ from collections.abc import Callable
 from enum import StrEnum
 
 from .. import files
-from ..profiles import PROFILES
+from ..profiles import CODE_LIMITS
 from . import bundle, collector, gvisor_lifecycle
 
 
@@ -101,9 +101,8 @@ def _mount_input(libc, source: Path, destination: Path) -> None:
         raise RuntimeError(f"Staged input is not read-only and noexec: {destination.name}")
 
 
-def _stage(assets: Path, root: Path, work: Path, profile_name: str,
+def _stage(assets: Path, root: Path, work: Path,
            launcher_mount: str, launcher_pid_ns: str, owner: int, chat_size: int) -> tuple[int, int]:
-    profile = PROFILES[profile_name]
     if not launcher_mount or os.readlink("/proc/self/ns/mnt") == launcher_mount or os.geteuid() != 0:
         raise RuntimeError("Staging requires the separate RootlessKit mount namespace")
     if not launcher_pid_ns or os.readlink("/proc/self/ns/pid") == launcher_pid_ns:
@@ -160,11 +159,10 @@ def _stage(assets: Path, root: Path, work: Path, profile_name: str,
                         None), "seal input tree")
     image = scratch / "rootfs"
     image.mkdir(mode=0o755)
-    image_size = f"size={profile.image_mib}m,mode=0755".encode()
     _checked(libc.mount(b"tmpfs", os.fsencode(image), b"tmpfs", ctypes.c_ulong(_MS_NOSUID | _MS_NODEV),
-                        image_size), "mount pinned profile image")
-    bundle.stage_bundle(assets, scratch, profile_name)
-    _mount_input(libc, work / "program", image / profile.program_name)
+                        b"size=256m,mode=0755"), "mount pinned profile image")
+    bundle.stage_bundle(assets, scratch)
+    _mount_input(libc, work / "program", image / "command.sh")
     if chat_size:
         _mount_input(libc, work / "chat.json", image / "chat.json")
     (scratch / "config.json").chmod(0o444)
@@ -252,8 +250,8 @@ def _wait_for_runtime_members(group: Path, sentry_pid: int, owner: int,
             time.sleep(min(.025, remaining))
 
 
-def _verify_inputs(image: Path, profile_name: str, chat_size: int) -> None:
-    program = image / PROFILES[profile_name].program_name
+def _verify_inputs(image: Path, chat_size: int) -> None:
+    program = image / "command.sh"
     if os.statvfs(program).f_flag & _SEALED_STAT != _SEALED_STAT:
         raise RuntimeError("Guest program is not sealed")
     chat = image / "chat.json"
@@ -265,7 +263,7 @@ def _verify_inputs(image: Path, profile_name: str, chat_size: int) -> None:
 
 
 def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
-            protected: tuple[Path, ...], profile_name: str, deadline: float, chat_size: int) -> None:
+            protected: tuple[Path, ...], deadline: float, chat_size: int) -> None:
     outer_ipc = os.readlink("/proc/self/ns/ipc")
     supervisor_pid = os.getppid()
     libc = ctypes.CDLL(None, use_errno=True)
@@ -298,7 +296,7 @@ def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
     if (os.statvfs(_SCRATCH / "input").f_flag & _SEALED_STAT != _SEALED_STAT
             or os.statvfs(_SCRATCH / "output").f_flag & _SEALED_STAT != _NOEXEC_STAT):
         raise RuntimeError("Unexpected sandbox file permissions")
-    _verify_inputs(_SCRATCH / "rootfs", profile_name, chat_size)
+    _verify_inputs(_SCRATCH / "rootfs", chat_size)
     # Keep gVisor thread counts within the configured CPU and PID limits.
     os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
     runtime = bundle.runtime_command(Path("/"), _SCRATCH)
@@ -313,18 +311,17 @@ def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
         channel.sendall(_OUTCOME.pack(_COMPLETED, code))
 
 
-def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, deadline: float,
+def run(assets: Path, group: Path, run_id: str, work: Path, deadline: float,
         launcher_mount: str, launcher_pid_ns: str, protected: tuple[Path, ...],
         check_cancelled: Callable[[], None], report_phase: Callable[[SetupPhase], None]) -> int:
     """Stage the bundle, verify its Sentry and return the actual guest exit status."""
     owner = 1
-    limits = PROFILES[profile_name].limits
     report_phase(SetupPhase.STAGE_ROOT)
     chat_size = int(os.environ["SANDBOX_POOL_CHAT_SIZE"])
-    usage = _stage(assets, _STAGED_ROOT, work, profile_name, launcher_mount, launcher_pid_ns, owner, chat_size)
+    usage = _stage(assets, _STAGED_ROOT, work, launcher_mount, launcher_pid_ns, owner, chat_size)
     check_cancelled()
     protected = (*protected, group / "cgroup.procs", group.parent / "launcher" / "cgroup.procs",
-                 *(group / control for control in limits))
+                 *(group / control for control in CODE_LIMITS))
     supervisor, worker = socket.socketpair()
     with supervisor, worker:
         report_phase(SetupPhase.CREATE_NESTED_NAMESPACE)
@@ -332,7 +329,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
         if pid == 0:
             supervisor.close()
             try:
-                _worker(worker, _STAGED_ROOT, group, run_id, protected, profile_name, deadline, chat_size)
+                _worker(worker, _STAGED_ROOT, group, run_id, protected, deadline, chat_size)
             except BaseException:
                 os._exit(1)
             os._exit(0)
@@ -351,7 +348,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, profile_name: str, d
             report_phase(SetupPhase.VERIFY_GVISOR)
             _wait_for_runtime_members(group, sentry_pid, owner, check_cancelled,
                                       executable=assets / "runtime/gvisor-bin/gvisor_sentry")
-            gvisor_lifecycle._check_limits(group, limits)
+            gvisor_lifecycle._check_limits(group, CODE_LIMITS)
             check_cancelled()
             if time.monotonic() >= deadline:
                 raise gvisor_lifecycle.GuestDeadline("Guest deadline expired before start")

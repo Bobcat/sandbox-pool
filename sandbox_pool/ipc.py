@@ -9,7 +9,6 @@ import struct
 import time
 
 from .files import MAX_WIRE
-from .profiles import PROFILES
 
 
 FRAME = struct.Struct("!I")
@@ -28,7 +27,6 @@ FIELDS = {"run_id", "profile", "timeout_ms", "fairness_key", "access", "program_
 class Job:
     uid: int
     run_id: str
-    profile: str
     deadline: float
     key: str
     program_size: int
@@ -73,9 +71,7 @@ async def read_frame(reader: asyncio.StreamReader, limit: int) -> dict:
 
 def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     received_at = clock()
-    name = record.get("profile")
-    if (not isinstance(name, str) or name not in PROFILES or record.get("access") not in ("local", "public")
-            or (name == "bash_python" and record["access"] != "local")):
+    if record.get("profile") != "bash_python" or record.get("access") not in ("local", "public"):
         raise ValueError("Profile or access class is unavailable")
     if record.keys() != FIELDS or record["storage"] != STORAGE or not valid_run_id(record["run_id"]):
         raise ValueError("Invalid job header")
@@ -92,7 +88,7 @@ def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     chat_size = record["chat_size"]
     if type(chat_size) is not int or not 0 <= chat_size <= MAX_CHAT:
         raise ValueError("Invalid chat size")
-    return Job(uid, record["run_id"], name, received_at + timeout_ms / 1000, key, length, files_size, chat_size,
+    return Job(uid, record["run_id"], received_at + timeout_ms / 1000, key, length, files_size, chat_size,
                record["access"] == "public")
 
 

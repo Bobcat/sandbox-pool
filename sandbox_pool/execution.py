@@ -10,7 +10,7 @@ import time
 
 from . import storage
 from .ipc import Job
-from .profiles import PROFILES
+from .profiles import CODE_LIMITS
 
 
 STDOUT_BYTES = 16 * 1024
@@ -129,10 +129,10 @@ def execute(assets: Path, unit: Path, job: Job, app_uid: int,
         return {"status": "not_admitted", "reason": "cancelled"}
     group = unit / f"run-{job.run_id}"
     group.mkdir()
-    for controller, value in PROFILES[job.profile].limits.items():
+    for controller, value in CODE_LIMITS.items():
         (group / controller).write_text(value + "\n")
 
-    command = [*PYTHON, str(assets / "launcher.pyz"), "attach", job.run_id, job.profile, str(deadline)]
+    command = [*PYTHON, str(assets / "launcher.pyz"), "attach", job.run_id, str(deadline)]
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SANDBOX_POOL_APP_UID": str(app_uid),
            "SANDBOX_POOL_CHAT_SIZE": str(job.chat_size),
            "SANDBOX_POOL_LAUNCHER_MOUNT_NS": os.readlink("/proc/self/ns/mnt"),

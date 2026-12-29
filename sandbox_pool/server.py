@@ -242,7 +242,7 @@ class Pool:
             outcome = f"status={(result or {}).get('status', 'no_result')}"
             if result and result["status"] == "not_admitted":
                 outcome += f" reason={result['reason']}"
-            print(f"job={job.run_id} profile={job.profile} {outcome}"
+            print(f"job={job.run_id} profile=bash_python {outcome}"
                   f" queue_ms={int(1000 * (started - queued_at))} execution_ms={run_ms}"
                   f" cleanup_ms={int(1000 * (time.monotonic() - execution_ended))}"
                   + (f" phase={phase}" if phase else ""), flush=True)

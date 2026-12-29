@@ -8,7 +8,7 @@ import shutil
 import stat
 import tarfile
 
-from ..profiles import CHECK_GUEST, PROFILES
+from ..profiles import GUEST
 
 
 RUNTIME_HASHES = {
@@ -81,12 +81,6 @@ BASH_IMAGE_HASHES = {
 }
 PYTHON_LIBS_NAME = "python-libs.tar"
 PYTHON_LIBS_SHA256 = "15da084a61d9094b5de08c144402dbce26af29ec45d331b6c358d13b82f13f4c"
-# Bash, awk and sort share these libraries with Python.
-BASH_ARCHIVE_LIBS = frozenset({
-    "lib/x86_64-linux-gnu/libcrypto.so.3",
-    "lib/x86_64-linux-gnu/libreadline.so.8",
-    "lib/x86_64-linux-gnu/libtinfo.so.6",
-})
 
 
 def trusted_file(path: Path) -> None:
@@ -127,12 +121,9 @@ def verify_profile_assets(assets: Path) -> None:
                 raise RuntimeError(f"Pinned profile asset does not match: {name}")
 
 
-def _stage_archive_libs(archive: Path, root: Path, *, only: frozenset[str] | None = None) -> None:
-    missing = set(only or ())
+def _stage_archive_libs(archive: Path, root: Path) -> None:
     with tarfile.open(archive, "r:") as tar:
         for member in tar:
-            if only is not None and member.name not in only:
-                continue
             path = PurePosixPath(member.name)
             if (member.type != tarfile.REGTYPE or path.is_absolute() or ".." in path.parts
                     or str(path) != member.name or member.name in IMAGE_HASHES or member.name in BASH_IMAGE_HASHES
@@ -143,9 +134,6 @@ def _stage_archive_libs(archive: Path, root: Path, *, only: frozenset[str] | Non
             with tar.extractfile(member) as source, target.open("xb") as dest:
                 shutil.copyfileobj(source, dest)
             target.chmod(0o444)
-            missing.discard(member.name)
-    if missing:
-        raise RuntimeError("Missing required libraries in the pinned archive")
 
 
 def runtime_command(assets: Path, work: Path) -> list[str]:
@@ -153,39 +141,31 @@ def runtime_command(assets: Path, work: Path) -> list[str]:
             "--platform=systrap", "--gvisor-marker-file", "--ignore-cgroups", "--directfs=false"]
 
 
-def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
+def stage_bundle(assets: Path, work: Path) -> None:
     root = work / "rootfs"
-    profile = PROFILES[profile_name]
-    files = (*IMAGE_HASHES, *BASH_IMAGE_HASHES) if profile_name in ("bash", "bash_python") else IMAGE_HASHES
-    for name in files:
+    for name in (*IMAGE_HASHES, *BASH_IMAGE_HASHES):
         source = assets / "image" / name
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         target.chmod(0o555 if name.startswith(("usr/bin/", "lib")) else 0o444)
-    _stage_archive_libs(assets / PYTHON_LIBS_NAME, root, only=BASH_ARCHIVE_LIBS if profile_name == "bash" else None)
-    if profile_name == "bash_python":
-        (root / "usr/bin/python3").hardlink_to(root / "usr/bin/python3.12")
-    # CPython also needs this directory in the minimal Bash image.
-    (root / "usr/lib/python3.12/lib-dynload").mkdir(parents=True, exist_ok=True)
+    _stage_archive_libs(assets / PYTHON_LIBS_NAME, root)
+    (root / "usr/bin/python3").hardlink_to(root / "usr/bin/python3.12")
     for directory in ("proc", "tmp", "dev", "input", "output"):
         (root / directory).mkdir()
     script = root / "entrypoint.py"
-    script.write_text(CHECK_GUEST + profile.guest)
+    script.write_text(GUEST)
     script.chmod(0o444)
     for path in (root, *root.rglob("*")):
         if path.is_dir():
             path.chmod(0o755)
-    env = ["LC_ALL=C"]
-    if profile_name == "python":
-        env.extend(("OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1"))
     config = {
         "ociVersion": "1.1.0",
         "root": {"path": "rootfs", "readonly": True},
         "process": {
             "terminal": False, "user": {"uid": 65534, "gid": 65534},
             "args": ["/usr/bin/python3.12", "-I", "-B", "-S", "/entrypoint.py"],
-            "cwd": "/", "env": env, "noNewPrivileges": True,
+            "cwd": "/", "env": ["LC_ALL=C"], "noNewPrivileges": True,
             "capabilities": {key: [] for key in ("bounding", "effective", "inheritable", "permitted", "ambient")},
         },
         "mounts": [
