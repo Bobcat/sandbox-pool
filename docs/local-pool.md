@@ -169,8 +169,8 @@ lowercase hex `run_id`, a `profile` of `python` or `bash`, `timeout_ms` from
   Zero means the file is absent. Send the field even when disabled.
 
 The header accepts exactly these fields and at most 1,024 bytes.
-Programs must contain 1 to 8,192
-bytes of UTF-8 code, with no NUL bytes and at least one non-whitespace
+Both profiles accept 1 to 20,480 bytes (20 KiB) of UTF-8 code.
+Programs must contain no NUL bytes and at least one non-whitespace
 character. Send the remaining time just before writing the header.
 The pool starts that budget on receipt. The client closes the connection
 when its own monotonic deadline passes.

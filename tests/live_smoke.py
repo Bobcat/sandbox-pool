@@ -217,6 +217,11 @@ else:
 async def check_profiles() -> None:
     await check_chat()
     await check_files()
+    for profile, tail in (("python", "print(42)"), ("bash", "echo 42")):
+        for size in (16_384, 16_385, 20_480):
+            program = f"#é\n{tail}".encode().rjust(size).decode()
+            result = await call(profile, program=program)
+            require(result.get("exit_code") == 0 and result["stdout"] == "42\n", f"{profile} {size} bytes")
     python = await call("python", program="print(sum(i * i for i in range(1, 11)))")
     require(python.get("exit_code") == 0 and python.get("stdout", "").strip() == "385", "Python")
     libraries = await call("python", program=(
