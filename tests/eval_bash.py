@@ -1,7 +1,6 @@
 """Verify the installed local Bash candidate and time both variants on an idle pool."""
 
 import asyncio
-from contextlib import suppress
 from math import ceil
 import re
 from statistics import median
@@ -10,7 +9,7 @@ import time
 import uuid
 
 from sandbox_pool import execution
-from tests.live_smoke import BASH_UTILITIES, CGROUP, SERVICE, call, file_record, require, text_pdf
+from tests.live_smoke import BASH_UTILITIES, CGROUP, SERVICE, admin, call, file_record, require, text_pdf
 
 
 PROBE = """set -eu
@@ -40,19 +39,23 @@ PY
 async def check_candidate() -> None:
     run = uuid.uuid4().hex
     group = CGROUP / f"run-{run}"
+    counters = [str(group / name) for name in ("pids.max", "memory.peak", "pids.peak")]
     probe = asyncio.create_task(call("bash_python", run=run, program=PROBE, chat=b"{}",
                                      snapshot=file_record("input/read.pdf", text_pdf())))
     memory = pids = 0
     while not probe.done():
-        with suppress(OSError):  # The job cgroup can disappear during a read.
-            if (group / "pids.max").read_text().strip() == "56":
-                memory = int((group / "memory.peak").read_text())
-                pids = int((group / "pids.peak").read_text())
-        await asyncio.sleep(.05)
+        await asyncio.sleep(.1)
+        if group.is_dir():
+            # Job cgroups are private to the pool account and disappear at cleanup.
+            rc, values = await admin("-u", "sandbox-pool", "/usr/bin/cat", *counters, check=False)
+            if not rc:
+                limit, mem, tasks = values.splitlines()
+                if limit == "56":
+                    memory, pids = int(mem), int(tasks)
     result = await probe
     require(result.get("exit_code") == 0 and result.get("output") == file_record("output/value", b"$125"),
             f"Python in Bash, {result.get('reason')}, stderr={result.get('stderr')}")
-    require(memory > 0 and 0 < pids <= 56, "job cgroup peaks")
+    require(memory > 0 and 0 < pids <= 56, f"job cgroup peaks (memory={memory}, pids={pids}, expected limit 56)")
     print(f"PASS Python in Bash, observed job peaks {memory / (1 << 20):.1f} MiB and {pids} PIDs")
 
     failed = await call("bash_python", snapshot=result["output"], program="""set -eu

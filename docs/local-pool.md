@@ -163,9 +163,10 @@ verified Bash utilities and full Python archive in a 256 MiB image.
 OpenMP default to one thread. Bash returns ordinary Python tracebacks
 within the existing stderr limit.
 
-After the live checks, run `python3 -B -m tests.eval_bash` as the app
-account while the pool is idle. It needs read access to the service
-journal and job cgroups. It checks imports, a matrix product, observed
+After the live checks, run `sudo -v` and then `python3 -B -m tests.eval_bash`
+as the app account while the pool is idle. The test reads the service
+journal as the app account and uses `sudo -n -u sandbox-pool` to read
+three counters in the private job cgroup. It checks imports, a matrix product, observed
 memory and PID peaks, file access, replacement, tracebacks, output stops
 and slot recovery. It then measures 30 runs each of `ls /input` in both
 shells and package imports in both Python environments. For total time
