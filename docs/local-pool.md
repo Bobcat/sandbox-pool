@@ -154,12 +154,31 @@ followed by `Sandbox Pool ready` after the forced crash. Record
 adjusting the ten-second cgroup cleanup allowance. The local socket tests
 verify that Python and Bash share one queue.
 
+### Local Bash evaluation
+
+This evaluation build adds `bash_python` for local tests only. Keep the
+regular OmniChat client on `bash` and `python`. The candidate combines the
+verified Bash utilities and full Python archive in a 256 MiB image.
+`python3` runs CPython 3.12 with NumPy, pandas and pypdf. OpenBLAS and
+OpenMP default to one thread. Bash returns ordinary Python tracebacks
+within the existing stderr limit.
+
+After the live checks, run `python3 -B -m tests.eval_bash` as the app
+account while the pool is idle. It needs read access to the service
+journal and job cgroups. It checks imports, a matrix product, observed
+memory and PID peaks, file access, replacement, tracebacks, output stops
+and slot recovery. It then measures 30 runs each of `ls /input` in both
+shells and package imports in both Python environments. For total time
+and the pool's `queue_ms`, it reports the first sample separately and
+the median and nearest-rank p95 of the remaining 29.
+
 ## Local socket contract
 
 Connect to `/run/sandbox-pool/pool.sock`. Both sides check the peer UID.
 Frames carry a four-byte network-order length followed by a UTF-8 JSON
 object. Each connection carries one job. Send a random 32-character
-lowercase hex `run_id`, a `profile` of `python` or `bash`, `timeout_ms` from
+lowercase hex `run_id`, a `profile` of `python`, `bash` or the local-only
+`bash_python` evaluation profile, `timeout_ms` from
 0 to 300,000, a `fairness_key`, `access` set to `local` or `public`, `storage` set to
 `volatile-v2` and three integer byte counts.
 
@@ -169,7 +188,7 @@ lowercase hex `run_id`, a `profile` of `python` or `bash`, `timeout_ms` from
   Zero means the file is absent. Send the field even when disabled.
 
 The header accepts exactly these fields and at most 1,024 bytes.
-Both profiles accept 1 to 20,480 bytes (20 KiB) of UTF-8 code.
+All profiles accept 1 to 20,480 bytes (20 KiB) of UTF-8 code.
 Programs must contain no NUL bytes and at least one non-whitespace
 character. Send the remaining time just before writing the header.
 The pool starts that budget on receipt. The client closes the connection

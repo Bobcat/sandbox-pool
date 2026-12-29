@@ -21,12 +21,15 @@ with open('/proc/self/status') as status:
 print('ready', flush=True)
 """
 
-BASH_GUEST = """\
+
+def _bash_guest(**extra: str) -> str:
+    env = {"PATH": "/usr/bin", "LC_ALL": "C", **extra}
+    return f"""\
 with open('/command.sh', encoding='utf-8') as source:
     command = source.read()
-os.execve('/usr/bin/bash', ['/usr/bin/bash', '--noprofile', '--norc', '-c', command],
-          {'PATH': '/usr/bin', 'LC_ALL': 'C'})
+os.execve('/usr/bin/bash', ['/usr/bin/bash', '--noprofile', '--norc', '-c', command], {env!r})
 """
+
 
 CODE_LIMITS = {
     "memory.max": "2147483648", "memory.swap.max": "0", "pids.max": "56",
@@ -44,5 +47,8 @@ class Profile:
 
 PROFILES = {
     "python": Profile(python.GUEST, CODE_LIMITS, 256, "code.py"),
-    "bash": Profile(BASH_GUEST, CODE_LIMITS, 32, "command.sh"),
+    "bash": Profile(_bash_guest(), CODE_LIMITS, 32, "command.sh"),
+    "bash_python": Profile(_bash_guest(PYTHONPATH="/usr/lib/python3.12/site-packages",
+                                       OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
+                           CODE_LIMITS, 256, "command.sh"),
 }

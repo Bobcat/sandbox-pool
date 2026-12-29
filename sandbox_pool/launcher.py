@@ -60,7 +60,7 @@ def _child(mode: str, run_id: str, profile: str, deadline_arg: str, assets: Path
         _record_phase(work, nested_runtime.SetupPhase.START_ROOTLESSKIT)
         argv = ["/usr/bin/rootlesskit", f"--state-dir={work / 'namespace'}", "--pidns", "--",
                 *execution.PYTHON, str(assets / "launcher.pyz"), "guest", run_id, profile, deadline_arg]
-        if profile == "bash":
+        if profile in ("bash", "bash_python"):
             # Leave space for pipelines within the job PID limit, including RootlessKit and gVisor.
             os.environ["GOMAXPROCS"] = "1"
         os.execv(argv[0], argv)

@@ -40,10 +40,12 @@ class ContractTests(unittest.TestCase):
         clock.assert_called_once_with()
         self.assertEqual(ipc.parse_job(header(timeout_ms=0), 1000, clock=clock).deadline, 50)
 
-    def test_local_and_public_jobs_use_the_same_two_profiles_and_limits(self):
-        self.assertEqual(set(PROFILES), {"python", "bash"})
-        for name in PROFILES:
-            for access in ("local", "public"):
+    def test_only_local_jobs_can_use_the_evaluation_profile(self):
+        self.assertEqual(set(PROFILES), {"python", "bash", "bash_python"})
+        self.assertEqual(PROFILES["bash_python"].limits, PROFILES["bash"].limits)
+        self.assertEqual(PROFILES["bash_python"].image_mib, 256)
+        for access, profiles in (("local", PROFILES), ("public", ("python", "bash"))):
+            for name in profiles:
                 body = {**header(profile=name, source="é" * 10_240), "access": access}
                 self.assertEqual(ipc.parse_job(body, 1000).program_size, ipc.MAX_PROGRAM)
                 with self.assertRaises(ValueError):
@@ -53,6 +55,7 @@ class ContractTests(unittest.TestCase):
         old_header["deadline_utc_ms"] = 1_000_000_000
         cases = [
             header(profile="unknown"),
+            {**header(profile="bash_python"), "access": "public"},
             {**header(), "input_size": 0},
             {k: v for k, v in header().items() if k != "files_size"},
             {**header(), "storage": "volatile-v1"},
@@ -429,7 +432,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_is_separate_from_uploads_and_disappears_before_reply(self):
         tree = file_record("input/chat.json", b"upload")
         chat = b"{}" + b" " * (ipc.MAX_CHAT - 2)
-        for profile in ("python", "bash"):
+        for profile in PROFILES:
             request = {**header(profile=profile), "files_size": len(tree), "chat_size": len(chat)}
             work = storage.RUNS / request["run_id"]
 

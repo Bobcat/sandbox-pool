@@ -156,7 +156,7 @@ def runtime_command(assets: Path, work: Path) -> list[str]:
 def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
     root = work / "rootfs"
     profile = PROFILES[profile_name]
-    files = (*IMAGE_HASHES, *BASH_IMAGE_HASHES) if profile_name == "bash" else IMAGE_HASHES
+    files = (*IMAGE_HASHES, *BASH_IMAGE_HASHES) if profile_name in ("bash", "bash_python") else IMAGE_HASHES
     for name in files:
         source = assets / "image" / name
         target = root / name
@@ -164,6 +164,8 @@ def stage_bundle(assets: Path, work: Path, profile_name: str) -> None:
         shutil.copyfile(source, target)
         target.chmod(0o555 if name.startswith(("usr/bin/", "lib")) else 0o444)
     _stage_archive_libs(assets / PYTHON_LIBS_NAME, root, only=BASH_ARCHIVE_LIBS if profile_name == "bash" else None)
+    if profile_name == "bash_python":
+        (root / "usr/bin/python3").hardlink_to(root / "usr/bin/python3.12")
     # CPython also needs this directory in the minimal Bash image.
     (root / "usr/lib/python3.12/lib-dynload").mkdir(parents=True, exist_ok=True)
     for directory in ("proc", "tmp", "dev", "input", "output"):

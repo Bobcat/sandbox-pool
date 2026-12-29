@@ -19,7 +19,8 @@ class RuntimeTests(TestCase):
         with TemporaryDirectory() as tmp:
             assets = Path(tmp)
             bash_only = {"usr/bin/jq", "lib/x86_64-linux-gnu/libjq.so.1"}
-            for name in bash_only:
+            interpreter = "usr/bin/python3.12"
+            for name in bash_only | {interpreter}:
                 path = assets / "image" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"fixture")
@@ -28,11 +29,11 @@ class RuntimeTests(TestCase):
                     member = tarfile.TarInfo(name)
                     member.size = 3
                     tar.addfile(member, io.BytesIO(b"lib"))
-            for profile in ("bash", "python"):
+            for profile in ("bash", "python", "bash_python"):
                 work = assets / profile
                 root = work / "rootfs"
                 (root / "usr/bin").mkdir(parents=True)
-                with (patch.object(bundle, "IMAGE_HASHES", {}),
+                with (patch.object(bundle, "IMAGE_HASHES", {interpreter: ""}),
                       patch.object(bundle, "BASH_IMAGE_HASHES", dict.fromkeys(bash_only))):
                     bundle.stage_bundle(assets, work, profile)
                 with self.subTest(profile=profile):
@@ -49,14 +50,19 @@ class RuntimeTests(TestCase):
                     for name in libs:
                         self.assertTrue((root / name).is_file())
                     for name in bash_only:
-                        self.assertEqual((root / name).is_file(), profile == "bash")
-                    self.assertEqual((root / python_only_lib).is_file(), profile == "python")
+                        self.assertEqual((root / name).is_file(), profile != "python")
+                    self.assertEqual((root / python_only_lib).is_file(), profile != "bash")
                     directory = root / "usr/lib/python3.12/lib-dynload"
                     self.assertTrue(directory.is_dir())
-                    self.assertEqual(list(directory.iterdir()), [root / extension] if profile == "python" else [])
+                    self.assertEqual(list(directory.iterdir()), [] if profile == "bash" else [root / extension])
+                    alias = root / "usr/bin/python3"
+                    self.assertEqual(alias.exists(), profile == "bash_python")
+                    if profile == "bash_python":
+                        self.assertFalse(alias.is_symlink())
+                        self.assertTrue(alias.samefile(root / interpreter))
 
     def test_nested_worker_rechecks_absence_size_and_seals_before_gvisor(self):
-        for profile in ("bash", "python"):
+        for profile in bundle.PROFILES:
             with TemporaryDirectory() as tmp, patch.object(os, "statvfs") as flags:
                 root = Path(tmp)
                 sealed = nested_runtime._SEALED_STAT

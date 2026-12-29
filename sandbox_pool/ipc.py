@@ -74,7 +74,8 @@ async def read_frame(reader: asyncio.StreamReader, limit: int) -> dict:
 def parse_job(record: dict, uid: int, *, clock=time.monotonic) -> Job:
     received_at = clock()
     name = record.get("profile")
-    if not isinstance(name, str) or name not in PROFILES or record.get("access") not in ("local", "public"):
+    if (not isinstance(name, str) or name not in PROFILES or record.get("access") not in ("local", "public")
+            or (name == "bash_python" and record["access"] != "local")):
         raise ValueError("Profile or access class is unavailable")
     if record.keys() != FIELDS or record["storage"] != STORAGE or not valid_run_id(record["run_id"]):
         raise ValueError("Invalid job header")
