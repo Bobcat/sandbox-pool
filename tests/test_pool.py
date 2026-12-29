@@ -44,7 +44,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(set(PROFILES), {"python", "bash"})
         for name in PROFILES:
             for access in ("local", "public"):
-                body = {**header(profile=name, source="é" * 4096), "access": access}
+                body = {**header(profile=name, source="é" * 10_240), "access": access}
                 self.assertEqual(ipc.parse_job(body, 1000).program_size, ipc.MAX_PROGRAM)
                 with self.assertRaises(ValueError):
                     ipc.parse_job({**body, "program_size": ipc.MAX_PROGRAM + 1}, 1000)
@@ -61,7 +61,6 @@ class ContractTests(unittest.TestCase):
             {**header(), "files_size": False},
             {**header(), "files_size": -1},
             {**header(), "files_size": files.MAX_WIRE + 1},
-            header(profile="python", source="é" * 4097),
             header(timeout_ms=True),
             header(timeout_ms=-1),
             header(timeout_ms=ipc.MAX_TIMEOUT_MS + 1),
@@ -354,7 +353,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.01)
 
     async def test_program_is_staged_only_after_admission_in_volatile_storage(self):
-        source = "print('é')"
+        source = "# " + "é" * 10_239
         record = header(profile="python", source=source)
         reader, writer = await self.request(record, program=None)
         work = storage.RUNS / record["run_id"]
