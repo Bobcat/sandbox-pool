@@ -13,12 +13,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from sandbox_pool import execution, files, ipc, recovery, server, storage
-from sandbox_pool.profiles import PROFILES
 from sandbox_pool.server import Pool
 from tests.live_smoke import file_record
 
 
-def header(key="guest", profile="bash", *, source="printf ok", timeout_ms=30_000):
+def header(key="guest", profile="bash_python", *, source="printf ok", timeout_ms=30_000):
     return {
         "run_id": uuid.uuid4().hex,
         "profile": profile,
@@ -40,14 +39,17 @@ class ContractTests(unittest.TestCase):
         clock.assert_called_once_with()
         self.assertEqual(ipc.parse_job(header(timeout_ms=0), 1000, clock=clock).deadline, 50)
 
-    def test_local_and_public_jobs_use_the_same_two_profiles_and_limits(self):
-        self.assertEqual(set(PROFILES), {"python", "bash"})
-        for name in PROFILES:
-            for access in ("local", "public"):
-                body = {**header(profile=name, source="é" * 10_240), "access": access}
-                self.assertEqual(ipc.parse_job(body, 1000).program_size, ipc.MAX_PROGRAM)
+    def test_bash_with_python_is_the_only_profile_for_both_access_classes(self):
+        for access in ("local", "public"):
+            body = {**header(source="é" * 10_240), "access": access}
+            job = ipc.parse_job(body, 1000)
+            self.assertEqual(job.program_size, ipc.MAX_PROGRAM)
+            self.assertEqual(job.public, access == "public")
+            with self.assertRaises(ValueError):
+                ipc.parse_job({**body, "program_size": ipc.MAX_PROGRAM + 1}, 1000)
+            for legacy in ("python", "bash"):
                 with self.assertRaises(ValueError):
-                    ipc.parse_job({**body, "program_size": ipc.MAX_PROGRAM + 1}, 1000)
+                    ipc.parse_job({**body, "profile": legacy}, 1000)
         old_header = header()
         del old_header["timeout_ms"]
         old_header["deadline_utc_ms"] = 1_000_000_000
@@ -304,7 +306,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
             if stop.is_set():
                 self.cancelled.set()
             (storage.RUNS / job.run_id / "returned").write_bytes(b"")
-            return {"status": "exited", "exit_code": 0, "stdout": job.profile}
+            return {"status": "exited", "exit_code": 0, "stdout": "ok"}
 
         def settle(job):
             if self.fail_cleanup:
@@ -354,7 +356,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_program_is_staged_only_after_admission_in_volatile_storage(self):
         source = "# " + "é" * 10_239
-        record = header(profile="python", source=source)
+        record = header(source=source)
         reader, writer = await self.request(record, program=None)
         work = storage.RUNS / record["run_id"]
         self.assertEqual(await self.receive(reader),
@@ -429,25 +431,24 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_is_separate_from_uploads_and_disappears_before_reply(self):
         tree = file_record("input/chat.json", b"upload")
         chat = b"{}" + b" " * (ipc.MAX_CHAT - 2)
-        for profile in ("python", "bash"):
-            request = {**header(profile=profile), "files_size": len(tree), "chat_size": len(chat)}
-            work = storage.RUNS / request["run_id"]
+        request = {**header(), "files_size": len(tree), "chat_size": len(chat)}
+        work = storage.RUNS / request["run_id"]
 
-            def execute(job, stop):
-                self.assertEqual((work / "snapshot").read_bytes(), tree)
-                self.assertEqual((work / "chat.json").stat().st_mode & 0o777, 0o444)
-                self.assertEqual((work / "chat.json").read_bytes(), chat)
-                (work / "returned").write_bytes(b"")
-                return execution.result_for((b"ready\nok", b""), 0, None)
+        def execute(job, stop):
+            self.assertEqual((work / "snapshot").read_bytes(), tree)
+            self.assertEqual((work / "chat.json").stat().st_mode & 0o777, 0o444)
+            self.assertEqual((work / "chat.json").read_bytes(), chat)
+            (work / "returned").write_bytes(b"")
+            return execution.result_for((b"ready\nok", b""), 0, None)
 
-            self.pool.execute = execute
-            reader, writer = await self.request(request, program=None)
-            self.assertEqual((await self.receive(reader))["status"], "admitted")
-            self.assertEqual(list(work.iterdir()), [])
-            writer.write(b"printf ok" + tree + chat)
-            await writer.drain()
-            self.assertEqual((await self.receive(reader))["files_size"], 0)
-            self.assertFalse(work.exists())
+        self.pool.execute = execute
+        reader, writer = await self.request(request, program=None)
+        self.assertEqual((await self.receive(reader))["status"], "admitted")
+        self.assertEqual(list(work.iterdir()), [])
+        writer.write(b"printf ok" + tree + chat)
+        await writer.drain()
+        self.assertEqual((await self.receive(reader))["files_size"], 0)
+        self.assertFalse(work.exists())
 
     async def test_disconnect_during_chat_transfer_discards_the_incomplete_job(self):
         reader, writer = await self.request({**header(), "chat_size": ipc.MAX_CHAT},
@@ -556,7 +557,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_slot_fifo_and_per_guest_queue_limit(self):
         first, _ = await self.request(header("a"))
         self.assertEqual((await self.receive(first))["status"], "admitted")
-        second, _ = await self.request(header("b", "python", source="print(1)"), program=b"print(1)")
+        second, _ = await self.request(header("b"))
         await self.queue_length(1)
         third, _ = await self.request(header("c"))
         await self.queue_length(2)
@@ -566,7 +567,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.release_active.set()
         self.assertEqual((await self.receive(first))["status"], "exited")
         self.assertEqual((await self.receive(second))["status"], "admitted")
-        self.assertEqual((await self.receive(second))["stdout"], "python")
+        self.assertEqual((await self.receive(second))["stdout"], "ok")
         self.assertEqual((await self.receive(third))["status"], "admitted")
         self.assertEqual((await self.receive(third))["status"], "exited")
         self.assertEqual([job.key for job in self.executions], ["a", "b", "c"])

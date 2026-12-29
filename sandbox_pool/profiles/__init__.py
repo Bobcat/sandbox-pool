@@ -1,11 +1,7 @@
-"""Fixed job profiles and the identity checks shared by their guest entry points."""
-
-from dataclasses import dataclass
-
-from . import python
+"""Guest entry point and job limits for Bash with Python."""
 
 
-CHECK_GUEST = """\
+GUEST = """\
 import os
 
 with open('/proc/gvisor/kernel_is_gvisor', 'rb'):
@@ -19,30 +15,16 @@ with open('/proc/self/status') as status:
     if int(capabilities.split()[1], 16):
         raise RuntimeError('Unexpected guest capabilities')
 print('ready', flush=True)
-"""
-
-BASH_GUEST = """\
 with open('/command.sh', encoding='utf-8') as source:
     command = source.read()
-os.execve('/usr/bin/bash', ['/usr/bin/bash', '--noprofile', '--norc', '-c', command],
-          {'PATH': '/usr/bin', 'LC_ALL': 'C'})
+os.execve('/usr/bin/bash', ['/usr/bin/bash', '--noprofile', '--norc', '-c', command], {
+    'PATH': '/usr/bin', 'LC_ALL': 'C', 'PYTHONPATH': '/usr/lib/python3.12/site-packages',
+    'PYTHONDONTWRITEBYTECODE': '1', 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1',
+})
 """
+
 
 CODE_LIMITS = {
     "memory.max": "2147483648", "memory.swap.max": "0", "pids.max": "56",
     "cpu.max": "200000 100000",
-}
-
-
-@dataclass(frozen=True)
-class Profile:
-    guest: str
-    limits: dict[str, str]
-    image_mib: int
-    program_name: str
-
-
-PROFILES = {
-    "python": Profile(python.GUEST, CODE_LIMITS, 256, "code.py"),
-    "bash": Profile(BASH_GUEST, CODE_LIMITS, 32, "command.sh"),
 }
