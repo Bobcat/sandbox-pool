@@ -48,7 +48,7 @@ class Profile:
 PROFILES = {
     "python": Profile(python.GUEST, CODE_LIMITS, 256, "code.py"),
     "bash": Profile(_bash_guest(), CODE_LIMITS, 32, "command.sh"),
-    "bash_python": Profile(_bash_guest(PYTHONPATH="/usr/lib/python3.12/site-packages",
+    "bash_python": Profile(_bash_guest(PYTHONPATH="/usr/lib/python3.12/site-packages", PYTHONDONTWRITEBYTECODE="1",
                                        OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
                            CODE_LIMITS, 256, "command.sh"),
 }

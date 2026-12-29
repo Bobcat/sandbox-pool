@@ -19,12 +19,13 @@ touch /tmp/marker
 python3 <<'PY'
 import os, sys
 from pathlib import Path
-assert sys.version_info[:2] == (3, 12)
+assert sys.version_info[:2] == (3, 12) and sys.dont_write_bytecode
 assert os.environ['OPENBLAS_NUM_THREADS'] == os.environ['OMP_NUM_THREADS'] == '1'
 import numpy, pandas, pypdf
 assert (numpy.__version__, pandas.__version__, pypdf.__version__) == ('2.5.5', '3.1.2', '7.4.2')
 a = numpy.ones((256, 256))
 assert (a @ a == 256).all() and pandas.Series([1, 2]).sum() == 3
+assert len(os.listdir('/proc/self/task')) == 1
 assert pypdf.PdfReader('/input/read.pdf').pages[0].extract_text().strip() == 'Sandbox PDF'
 assert Path('/chat.json').read_bytes() == b'{}'
 for path in ('/input/read.pdf', '/chat.json', '/usr/bin/python3'):
@@ -43,7 +44,7 @@ async def check_candidate() -> None:
                                      snapshot=file_record("input/read.pdf", text_pdf())))
     memory = pids = 0
     while not probe.done():
-        with suppress(FileNotFoundError, ProcessLookupError):
+        with suppress(OSError):  # The job cgroup can disappear during a read.
             if (group / "pids.max").read_text().strip() == "56":
                 memory = int((group / "memory.peak").read_text())
                 pids = int((group / "pids.peak").read_text())
@@ -67,7 +68,8 @@ python3 -c 'raise ValueError("fixed diagnostic")'
     stopped = await call("bash_python", program="""touch /output/partial &&
 python3 -c 'print("x" * 100000)'
 """)
-    require(stopped.get("stop_reason") == "output_limit" and "output" not in stopped
+    require(stopped.get("stop_reason") == "output_limit"
+            and not {"files_size", "files_error", "output"}.intersection(stopped)
             and stopped["stdout_truncated"] and stopped["stdout"] == "x" * execution.STDOUT_BYTES,
             "bounded stdout and discard after stop")
     utilities = await call("bash_python", program=BASH_UTILITIES)
