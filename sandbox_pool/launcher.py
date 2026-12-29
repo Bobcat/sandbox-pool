@@ -120,7 +120,6 @@ def main() -> None:
              "Launcher requires its delegated systemd service and separate accounts")
     gvisor_lifecycle.verify_unit(UNIT_PATH, limits=UNIT_LIMITS)
     bundle.verify_assets(assets)
-    bundle.verify_profile_assets(assets)
     _require(os.readlink("/proc/self/ns/net") != (assets / "host-net.txt").read_text().strip()
              and {name for _, name in socket.if_nameindex()} == {"lo"}, "Launcher requires a private network namespace")
     os.umask(0o077)

@@ -96,7 +96,8 @@ def trusted_file(path: Path) -> None:
 def verify_assets(assets: Path) -> None:
     trusted_file(assets / "launcher.pyz")
     trusted_file(assets / "host-net.txt")
-    for folder, pins in (("runtime", RUNTIME_HASHES), ("image", IMAGE_HASHES)):
+    for folder, pins in (("runtime", RUNTIME_HASHES), ("image", IMAGE_HASHES),
+                         ("image", BASH_IMAGE_HASHES), (".", {PYTHON_LIBS_NAME: PYTHON_LIBS_SHA256})):
         for name, digest in pins.items():
             path = assets / folder / name
             trusted_file(path)
@@ -105,20 +106,6 @@ def verify_assets(assets: Path) -> None:
             with path.open("rb") as asset:
                 if hashlib.file_digest(asset, "sha256").hexdigest() != digest:
                     raise RuntimeError(f"Pinned asset does not match: {folder}/{name}")
-
-
-def verify_profile_assets(assets: Path) -> None:
-    path = assets / PYTHON_LIBS_NAME
-    trusted_file(path)
-    with path.open("rb") as archive:
-        if hashlib.file_digest(archive, "sha256").hexdigest() != PYTHON_LIBS_SHA256:
-            raise RuntimeError("Pinned Python library archive does not match")
-    for name, digest in BASH_IMAGE_HASHES.items():
-        path = assets / "image" / name
-        trusted_file(path)
-        with path.open("rb") as asset:
-            if hashlib.file_digest(asset, "sha256").hexdigest() != digest:
-                raise RuntimeError(f"Pinned profile asset does not match: {name}")
 
 
 def _stage_archive_libs(archive: Path, root: Path) -> None:
