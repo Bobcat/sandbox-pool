@@ -229,6 +229,14 @@ import os, sys
 assert sys.version_info[:2] == (3, 12) and sys.dont_write_bytecode
 assert os.environ['OPENBLAS_NUM_THREADS'] == os.environ['OMP_NUM_THREADS'] == '1'
 import numpy, pandas, pypdf
+from io import BytesIO
+from PIL import Image, ImageOps
+assert Image.__version__ == '13.0.0'
+for fmt in ('JPEG', 'PNG', 'WEBP'):
+    buf = BytesIO()
+    Image.new('RGB', (3, 5), 'white').save(buf, fmt)
+    with Image.open(buf, formats=(fmt,)) as image:
+        assert ImageOps.exif_transpose(image).convert('RGB').tobytes() == bytes([255]) * 45
 assert (numpy.__version__, pandas.__version__, pypdf.__version__) == ('2.5.5', '3.1.2', '7.4.2')
 a = numpy.ones((256, 256))
 assert (a @ a == 256).all() and pandas.Series([1, 2]).sum() == 3
