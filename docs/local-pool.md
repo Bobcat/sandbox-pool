@@ -46,8 +46,8 @@ PYTHON
 ```
 
 Install these files alongside the base image as root-owned regular files
-with mode `0444`. The `python-libs.tar` archive includes NumPy, pandas
-and pypdf. It also supplies `libcrypto.so.3` for `sort` and the Bash and
+with mode `0444`. The `python-libs.tar` archive includes NumPy, pandas,
+pypdf and Pillow. It also supplies `libcrypto.so.3` for `sort` and the Bash and
 awk terminal libraries.
 
 A rebuild requires the exact versions in
@@ -158,7 +158,8 @@ check admission, queue fairness and cleanup for local and public jobs.
 
 Every job starts Bash with the verified utilities and the full Python
 archive in a 256 MiB image. `python3` runs CPython 3.12 with NumPy,
-pandas and pypdf. OpenBLAS and OpenMP default to one thread. Python
+pandas, pypdf and Pillow. The live test exercises JPEG, PNG and WebP
+inside gVisor. OpenBLAS and OpenMP default to one thread. Python
 exceptions produce ordinary tracebacks within the stderr limit.
 
 Update the launcher and the client together. The pool rejects the old
