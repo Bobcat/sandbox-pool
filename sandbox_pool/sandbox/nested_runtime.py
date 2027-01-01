@@ -102,7 +102,7 @@ def _mount_input(libc, source: Path, destination: Path) -> None:
 
 
 def _stage(assets: Path, root: Path, work: Path,
-           launcher_mount: str, launcher_pid_ns: str, owner: int, chat_size: int) -> tuple[int, int]:
+           launcher_mount: str, launcher_pid_ns: str, owner: int) -> tuple[int, int]:
     if not launcher_mount or os.readlink("/proc/self/ns/mnt") == launcher_mount or os.geteuid() != 0:
         raise RuntimeError("Staging requires the separate RootlessKit mount namespace")
     if not launcher_pid_ns or os.readlink("/proc/self/ns/pid") == launcher_pid_ns:
@@ -163,8 +163,6 @@ def _stage(assets: Path, root: Path, work: Path,
                         b"size=256m,mode=0755"), "mount pinned profile image")
     bundle.stage_bundle(assets, scratch)
     _mount_input(libc, work / "program", image / "command.sh")
-    if chat_size:
-        _mount_input(libc, work / "chat.json", image / "chat.json")
     (scratch / "config.json").chmod(0o444)
     _checked(libc.mount(None, os.fsencode(image), None, ctypes.c_ulong(_MS_REMOUNT | _MS_RDONLY | _MS_NOSUID | _MS_NODEV),
                         None), "seal fixed image read-only")
@@ -250,20 +248,14 @@ def _wait_for_runtime_members(group: Path, sentry_pid: int, owner: int,
             time.sleep(min(.025, remaining))
 
 
-def _verify_inputs(image: Path, chat_size: int) -> None:
+def _verify_program(image: Path) -> None:
     program = image / "command.sh"
     if os.statvfs(program).f_flag & _SEALED_STAT != _SEALED_STAT:
         raise RuntimeError("Guest program is not sealed")
-    chat = image / "chat.json"
-    if chat_size:
-        if chat.stat().st_size != chat_size or os.statvfs(chat).f_flag & _SEALED_STAT != _SEALED_STAT:
-            raise RuntimeError("Invalid chat mount")
-    elif os.path.lexists(chat):
-        raise RuntimeError("Unexpected chat mount")
 
 
 def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
-            protected: tuple[Path, ...], deadline: float, chat_size: int) -> None:
+            protected: tuple[Path, ...], deadline: float) -> None:
     outer_ipc = os.readlink("/proc/self/ns/ipc")
     supervisor_pid = os.getppid()
     libc = ctypes.CDLL(None, use_errno=True)
@@ -296,7 +288,7 @@ def _worker(channel: socket.socket, root: Path, group: Path, run_id: str,
     if (os.statvfs(_SCRATCH / "input").f_flag & _SEALED_STAT != _SEALED_STAT
             or os.statvfs(_SCRATCH / "output").f_flag & _SEALED_STAT != _NOEXEC_STAT):
         raise RuntimeError("Unexpected sandbox file permissions")
-    _verify_inputs(_SCRATCH / "rootfs", chat_size)
+    _verify_program(_SCRATCH / "rootfs")
     # Keep gVisor thread counts within the configured CPU and PID limits.
     os.sched_setaffinity(0, set(sorted(os.sched_getaffinity(0))[:2]))
     runtime = bundle.runtime_command(Path("/"), _SCRATCH)
@@ -317,8 +309,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, deadline: float,
     """Stage the bundle, verify its Sentry and return the actual guest exit status."""
     owner = 1
     report_phase(SetupPhase.STAGE_ROOT)
-    chat_size = int(os.environ["SANDBOX_POOL_CHAT_SIZE"])
-    usage = _stage(assets, _STAGED_ROOT, work, launcher_mount, launcher_pid_ns, owner, chat_size)
+    usage = _stage(assets, _STAGED_ROOT, work, launcher_mount, launcher_pid_ns, owner)
     check_cancelled()
     protected = (*protected, group / "cgroup.procs", group.parent / "launcher" / "cgroup.procs",
                  *(group / control for control in CODE_LIMITS))
@@ -329,7 +320,7 @@ def run(assets: Path, group: Path, run_id: str, work: Path, deadline: float,
         if pid == 0:
             supervisor.close()
             try:
-                _worker(worker, _STAGED_ROOT, group, run_id, protected, deadline, chat_size)
+                _worker(worker, _STAGED_ROOT, group, run_id, protected, deadline)
             except BaseException:
                 os._exit(1)
             os._exit(0)

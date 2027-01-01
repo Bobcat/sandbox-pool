@@ -82,9 +82,8 @@ The launcher checks the ownership and hashes before binding the socket.
 ## Staging and upgrades
 
 Upgrade the launcher, unit and OmniChat client together. Drain jobs and
-stop new requests first. Install the v2 pool and run the live checks
-before starting the v2 client. Version 1 cannot exchange jobs with
-version 2, even if the client disables the chat mount.
+stop new requests first. Install the v3 pool and run the live checks
+before starting the v3 client. The pool rejects v2 headers before admission.
 Let the previous pool recover any entries in
 `/var/lib/sandbox-pool/runs` before switching. The new launcher refuses
 nonempty legacy staging. A mixed installation rejects jobs. For rollback,
@@ -96,7 +95,7 @@ directory. The previous launcher requires it at startup.
 
 The unit mounts private `noswap` tmpfs filesystems at `/var/tmp` (160 MiB)
 and `/tmp` (16 MiB). The first holds one job under
-`/var/tmp/sandbox-pool/<run_id>`, including its program, optional chat,
+`/var/tmp/sandbox-pool/<run_id>`, including its program,
 incoming and outgoing file records and RootlessKit state. Before admission, the pool
 reserves room for the declared request, the largest permitted file reply
 and 16 MiB for control files. The second mount covers helper temporary
@@ -130,9 +129,7 @@ sudo -v
 python3 -B -m tests.live_smoke --lifecycle
 ```
 
-The first suite checks a full 8 MiB read-only chat beside a 64 MiB
-upload called `chat.json`. It checks that a subsequent
-job without a chat sees no file at `/chat.json`.
+The first suite checks that a 64 MiB upload named `chat.json` is available only under `/input/`.
 It exercises all 25 additional Bash utilities in guest
 `/tmp/`, including recursive globs and a JSON query. It checks Python
 libraries, PDF text extraction, scratch isolation, the combined output
@@ -176,12 +173,10 @@ Frames carry a four-byte network-order length followed by a UTF-8 JSON
 object. Each connection carries one job. Send a random 32-character
 lowercase hex `run_id`, a `profile` of `bash_python`, `timeout_ms` from
 0 to 300,000, a `fairness_key`, `access` set to `local` or `public`, `storage` set to
-`volatile-v2` and three integer byte counts.
+`volatile-v3` and two integer byte counts.
 
 - `program_size` counts UTF-8 program bytes.
 - `files_size` includes file metadata. An empty tree uses zero.
-- `chat_size` counts the separate `/chat.json` payload, up to 8,388,608 bytes.
-  Zero means the file is absent. Send the field even when disabled.
 
 The header accepts exactly these fields and at most 1,024 bytes.
 Bash accepts 1 to 20,480 bytes (20 KiB) of UTF-8 code.
@@ -207,10 +202,9 @@ seconds for stopping and cleanup, 1 second for delivery and at least
 1 second for setup and execution.
 
 Require an admission frame containing exactly the original `run_id`,
-`status` set to `admitted` and `storage` set to `volatile-v2`. On that same
+`status` set to `admitted` and `storage` set to `volatile-v3`. On that same
 socket, send exactly `program_size` raw bytes of code followed by
-`files_size` bytes of [file records](#file-records) and `chat_size` bytes
-of chat data, in that order. Close the socket without sending any payload
+`files_size` bytes of [file records](#file-records), in that order. Close the socket without sending any payload
 if admission is missing or incompatible.
 A `not_admitted` reply carries a reason such as `expired` or `queue_full`.
 Invalid jobs with a valid `run_id` receive `not_admitted: invalid`.

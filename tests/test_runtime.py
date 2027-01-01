@@ -52,25 +52,17 @@ class RuntimeTests(TestCase):
             self.assertTrue(alias.samefile(root / interpreter))
             compile((root / "entrypoint.py").read_text(), "entrypoint.py", "exec")
 
-    def test_nested_worker_rechecks_absence_size_and_seals_before_gvisor(self):
+    def test_nested_worker_rechecks_program_seals_before_gvisor(self):
         with TemporaryDirectory() as tmp, patch.object(os, "statvfs") as flags:
             root = Path(tmp)
             sealed = nested_runtime._SEALED_STAT
             flags.return_value = Mock(f_flag=sealed)
-            nested_runtime._verify_inputs(root, 0)
-            with self.assertRaises(FileNotFoundError):
-                nested_runtime._verify_inputs(root, 2)
-            chat = root / "chat.json"
-            chat.write_bytes(b"{}")
-            nested_runtime._verify_inputs(root, 2)
-            self.assertEqual(flags.call_args.args, (chat,))
-            for size in (0, 1, 3):
-                with self.assertRaises(RuntimeError):
-                    nested_runtime._verify_inputs(root, size)
+            nested_runtime._verify_program(root)
+            flags.assert_called_once_with(root / "command.sh")
             for flag in (os.ST_RDONLY, os.ST_NOEXEC, os.ST_NOSUID, os.ST_NODEV):
-                flags.side_effect = [Mock(f_flag=sealed), Mock(f_flag=sealed ^ flag)]
-                with self.assertRaisesRegex(RuntimeError, "Invalid chat mount"):
-                    nested_runtime._verify_inputs(root, 2)
+                flags.return_value = Mock(f_flag=sealed ^ flag)
+                with self.assertRaisesRegex(RuntimeError, "Guest program is not sealed"):
+                    nested_runtime._verify_program(root)
 
     def test_archive_cannot_replace_the_guest_interpreter(self):
         with TemporaryDirectory() as tmp:
