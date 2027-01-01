@@ -64,12 +64,12 @@ async def connected_pool():
 
 
 @asynccontextmanager
-async def job(run: str, *, program: str, seconds: float, snapshot: bytes = b"", chat: bytes = b""):
+async def job(run: str, *, program: str, seconds: float, snapshot: bytes = b""):
     deadline = time.monotonic() + seconds
     source = program.encode()
     request = {
         "run_id": run, "profile": "bash_python", "access": "local", "fairness_key": "dc2-smoke",
-        "program_size": len(source), "files_size": len(snapshot), "chat_size": len(chat), "storage": ipc.STORAGE,
+        "program_size": len(source), "files_size": len(snapshot), "storage": ipc.STORAGE,
     }
     async with asyncio.timeout_at(deadline), connected_pool() as (reader, writer):
         request["timeout_ms"] = max(0, int((deadline - time.monotonic()) * 1000))
@@ -79,15 +79,14 @@ async def job(run: str, *, program: str, seconds: float, snapshot: bytes = b"", 
             raise RuntimeError(f"Job was not admitted: {admitted.get('reason', 'unexpected response')}")
         writer.write(source)
         writer.write(snapshot)
-        writer.write(chat)
         await writer.drain()
         yield reader
 
 
 async def call(*, program: str, seconds: float = 35, run: str | None = None,
-               snapshot: bytes = b"", chat: bytes = b"") -> dict:
+               snapshot: bytes = b"") -> dict:
     run = run or uuid.uuid4().hex
-    async with job(run, program=program, seconds=seconds, snapshot=snapshot, chat=chat) as reader:
+    async with job(run, program=program, seconds=seconds, snapshot=snapshot) as reader:
         result = await ipc.read_frame(reader, ipc.MAX_REPLY)
         if result.pop("run_id", None) != run:
             raise RuntimeError("Mismatched job ID")
@@ -184,38 +183,15 @@ def text_pdf() -> bytes:
     return pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(pdf)
 
 
-async def check_chat() -> None:
-    chat = b'{"turns":[]}\n'.ljust(ipc.MAX_CHAT)
+async def check_guest() -> None:
     snapshot = file_record("input/chat.json", b"upload".ljust(files.MAX_BYTES))
-    program = """
-set -eu
-test "$(stat -c %s /chat.json)" = 8388608
+    program = """set -e
+test ! -e /chat.json
 test "$(stat -c %s /input/chat.json)" = 67108864
 test "$(head -c 6 /input/chat.json)" = upload
-test "$(head -c 12 /chat.json)" = '{"turns":[]}'
-if echo bad 2>/dev/null >> /chat.json; then exit 8; fi
-python3 <<'PY'
-from pathlib import Path
-chat = Path('/chat.json')
-assert chat.read_bytes() == b'{"turns":[]}\\n'.ljust(8 << 20)
-upload = Path('/input/chat.json')
-assert upload.stat().st_size == 64 << 20 and upload.open('rb').read(6) == b'upload'
-try:
-    chat.write_bytes(b'bad')
-except OSError:
-    pass
-else:
-    raise AssertionError('chat was writable')
-PY
 """
-    result = await call(program=program, snapshot=snapshot, chat=chat, seconds=55)
-    require(result.get("exit_code") == 0 and result.get("output") == b"", "full chat and files")
-    require((await call(program="test ! -e /chat.json")).get("exit_code") == 0, "no inherited chat")
-    print("PASS read-only chat, full upload with the same name and cleanup")
-
-
-async def check_guest() -> None:
-    await check_chat()
+    result = await call(program=program, snapshot=snapshot, seconds=55)
+    require(result.get("exit_code") == 0 and result.get("output") == b"", "full upload without a transcript")
     await check_files()
     for size in (16_384, 16_385, 20_480):
         program = "#é\npython3 -c 'print(42)'".encode().rjust(size).decode()
