@@ -61,7 +61,7 @@ test "$(seq 3 | shuf | sort -n | tr '\n' ' ')" = '1 2 3 '
 # env skips the Bash builtins. A missing library stops a program before it prints its version.
 START_PROGRAMS = "\n".join((
     "for name in " + " ".join(Path(name).name for name in BASH_IMAGE_HASHES if name.startswith("usr/bin/")) + "; do",
-    """  text=$(env "$name" --version 2>&1) || test "$name" = false || echo "$name: $text"
+    """  text=$(env "$name" --version 2>&1) || test "$name $?" = "false 1" || echo "$name: $text"
 done"""))
 
 
