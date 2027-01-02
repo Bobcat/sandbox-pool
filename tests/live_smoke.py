@@ -252,7 +252,9 @@ PY
     output = await call(program="python3 <<'PY'\nimport os; os.write(1, b'a' * 40_000); os.write(2, b'b' * 40_000)\nPY")
     require(output.get("stop_reason") == "output_limit" and output.get("exit_code") is None
             and output["stdout_truncated"] and output["stderr_truncated"]
-            and output["stdout"] == "a" * execution.STDOUT_BYTES
+            and output["stdout"].replace(execution.GAP.decode(), "") == "a" * (
+                execution.STDOUT_BYTES - len(execution.GAP)
+            )
             and output["stderr"].replace(execution.GAP.decode(), "") == "b" * (
                 execution.STDERR_BYTES - len(execution.GAP)
             ), "combined output stop")

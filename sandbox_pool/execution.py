@@ -21,7 +21,7 @@ CGROUP_CLEANUP_SECONDS = 10
 CLEANUP_SECONDS = CGROUP_CLEANUP_SECONDS + 1
 DELIVERY_SECONDS = 1
 MIN_RUN_SECONDS = 1
-GAP = b"\n[... stderr shortened ...]\n"
+GAP = b"\n[... output shortened ...]\n"
 PYTHON = ("/usr/bin/python3", "-I", "-B")
 
 
@@ -31,17 +31,15 @@ def _normalize(raw: bytes) -> bytes:
                    for char in text).encode("utf-8")
 
 
-def _preview(raw: bytes, limit: int, *, keep_tail: bool = False) -> tuple[str, bool]:
+def _preview(raw: bytes, limit: int) -> tuple[str, bool]:
     normalized = _normalize(raw)
     if len(normalized) <= limit:
         return normalized.decode("utf-8"), False
-    if keep_tail:
-        first = (limit - len(GAP)) // 2
-        last = limit - len(GAP) - first
-        head = normalized[:first].decode("utf-8", errors="ignore")
-        tail = normalized[-last:].decode("utf-8", errors="ignore")
-        return head + GAP.decode("ascii") + tail, True
-    return normalized[:limit].decode("utf-8", errors="ignore"), True
+    first = (limit - len(GAP)) // 2
+    last = limit - len(GAP) - first
+    head = normalized[:first].decode("utf-8", errors="ignore")
+    tail = normalized[-last:].decode("utf-8", errors="ignore")
+    return head + GAP.decode("ascii") + tail, True
 
 
 def result_for(streams: tuple[bytes, bytes], code: int | None,
@@ -54,7 +52,7 @@ def result_for(streams: tuple[bytes, bytes], code: int | None,
         return {"status": "failed", "reason": stop or "runtime_failed"}
     stdout = stdout.removeprefix(b"ready\n")
     output, output_cut = _preview(stdout, STDOUT_BYTES)
-    errors, errors_cut = _preview(stderr, STDERR_BYTES, keep_tail=True)
+    errors, errors_cut = _preview(stderr, STDERR_BYTES)
     return {
         "status": "stopped" if stop else "exited",
         "exit_code": code,

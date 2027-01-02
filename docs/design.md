@@ -140,8 +140,9 @@ the available previews and the stop reason. Keep partial output on failure.
 Decode each stream independently. Replace invalid UTF-8 and escape control
 characters other than whitespace used for text layout. Cap the resulting
 UTF-8 text at 16 KiB for stdout and 4 KiB for stderr. Cut at character
-boundaries. For truncated stderr, keep the start and end with a gap marker
-inside the cap, so the final error can survive a long warning stream. Size
+boundaries. When a stream exceeds its cap, keep the start and end with a gap
+marker inside the cap, so a final result or error can survive long output.
+After a hard stop, the end is the last output captured before the stop. Size
 the client frame limit for the bounded previews, JSON escaping and metadata.
 Record queue wait, execution and cleanup time separately.
 
