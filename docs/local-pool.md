@@ -47,8 +47,8 @@ PYTHON
 
 Install these files alongside the base image as root-owned regular files
 with mode `0444`. The `python-libs.tar` archive includes NumPy, pandas,
-pypdf and Pillow. It also supplies `libcrypto.so.3` for `sort` and the Bash and
-awk terminal libraries.
+pypdf and Pillow. It also supplies `libcrypto.so.3` for `sort` and the
+checksum programs, and the Bash and awk terminal libraries.
 
 A rebuild requires the exact versions in
 [`python-system-packages.lock`](../sandbox_pool/python-system-packages.lock),
@@ -130,7 +130,7 @@ python3 -B -m tests.live_smoke --lifecycle
 ```
 
 The first suite checks that a 64 MiB upload named `chat.json` is available only under `/input/`.
-It exercises all 25 additional Bash utilities in guest
+It starts every pinned program and exercises the common ones in guest
 `/tmp/`, including recursive globs and a JSON query. It checks Python
 libraries, PDF text extraction, scratch isolation, the combined output
 cap and partial output on a guest exception. It passes Bash output into
@@ -154,8 +154,11 @@ check admission, queue fairness and cleanup for local and public jobs.
 ### Bash with Python
 
 Every job starts Bash with the verified utilities and the full Python
-archive in a 256 MiB image. `python3` runs CPython 3.12 with NumPy,
-pandas, pypdf and Pillow. The live test exercises JPEG, PNG and WebP
+archive in a 256 MiB image. The utilities are awk, cmp, diff, find, grep,
+jq, sed, xargs and GNU coreutils. `stdbuf` is left out because it needs a
+separate preload library, and `chroot` because the guest lacks the
+capability it needs. `python` and `python3` both run CPython 3.12 with
+NumPy, pandas, pypdf and Pillow. The live test exercises JPEG, PNG and WebP
 inside gVisor. OpenBLAS and OpenMP default to one thread. Python
 exceptions produce ordinary tracebacks within the stderr limit.
 
