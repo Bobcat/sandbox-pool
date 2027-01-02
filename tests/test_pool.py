@@ -3,6 +3,7 @@ from collections import deque
 import contextlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -99,15 +100,23 @@ class ContractTests(unittest.TestCase):
             result = execution.result_for((b"ready\npartial", b"runtime diagnostic"), None, reason)
             self.assertEqual(result, {"status": "failed", "reason": reason})
 
-    def test_output_limits_are_measured_after_normalization_and_keep_stderr_tail(self):
+    def test_output_limits_are_measured_after_normalization_and_keep_both_ends(self):
         result = execution.result_for(
-            (b"ready\n" + b"\xff\x1b" * 10_000, b"warning\n" * 1000 + b"Error: failed\n"),
+            (b"ready\nfirst check\n" + b"\xff\x1b" * 10_000 + b"\nALL_OK\n",
+             b"warning\n" * 1000 + b"Error: failed\n"),
             None, "output_limit", 0,
         )
         self.assertLessEqual(len(result["stdout"].encode("utf-8")), execution.STDOUT_BYTES)
         self.assertLessEqual(len(result["stderr"].encode("utf-8")), execution.STDERR_BYTES)
         self.assertIn("\\x1b", result["stdout"])
+        self.assertTrue(result["stdout"].startswith("first check\n"))
+        self.assertTrue(result["stdout"].endswith("\nALL_OK\n"))
+        self.assertTrue(result["stderr"].startswith("warning\n"))
         self.assertTrue(result["stderr"].endswith("Error: failed\n"))
+        for stream, size in (("stdout", 70_020), ("stderr", 8_014)):
+            head, omitted, tail = re.split(r"\n\[\.\.\. output shortened, (\d+) bytes omitted \.\.\.\]\n",
+                                           result[stream])
+            self.assertEqual(len((head + tail).encode("utf-8")) + int(omitted), size)
         self.assertTrue(result["stdout_truncated"])
         self.assertTrue(result["stderr_truncated"])
         self.assertEqual(result["stop_reason"], "output_limit")
