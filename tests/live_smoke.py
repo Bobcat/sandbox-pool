@@ -5,6 +5,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import pwd
+import re
 import time
 import uuid
 
@@ -100,6 +101,12 @@ async def call(*, program: str, seconds: float = 35, run: str | None = None,
 def require(condition: bool, stage: str) -> None:
     if not condition:
         raise RuntimeError(f"Pool smoke failed at {stage}")
+
+
+def shortened(text: str, char: str, limit: int) -> bool:
+    gap = re.fullmatch(r"(.+)\n\[\.\.\. output shortened, [1-9]\d* bytes omitted \.\.\.\]\n(.+)", text)
+    # The count can have one digit less than the reserved room.
+    return gap is not None and set(gap[1] + gap[2]) == {char} and limit - 1 <= len(text) <= limit
 
 
 def file_record(path: str, data: bytes | None = b"", stamp: int = 123456789) -> bytes:
@@ -252,12 +259,8 @@ PY
     output = await call(program="python3 <<'PY'\nimport os; os.write(1, b'a' * 40_000); os.write(2, b'b' * 40_000)\nPY")
     require(output.get("stop_reason") == "output_limit" and output.get("exit_code") is None
             and output["stdout_truncated"] and output["stderr_truncated"]
-            and output["stdout"].replace(execution.GAP.decode(), "") == "a" * (
-                execution.STDOUT_BYTES - len(execution.GAP)
-            )
-            and output["stderr"].replace(execution.GAP.decode(), "") == "b" * (
-                execution.STDERR_BYTES - len(execution.GAP)
-            ), "combined output stop")
+            and shortened(output["stdout"], "a", execution.STDOUT_BYTES)
+            and shortened(output["stderr"], "b", execution.STDERR_BYTES), "combined output stop")
     stopped = await call(program=(
         "python3 <<'PY'\n"
         "import sys, time; open('/output/partial', 'w').close(); print('before', file=sys.stderr); time.sleep(30)"

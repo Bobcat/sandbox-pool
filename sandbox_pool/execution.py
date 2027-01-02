@@ -21,7 +21,7 @@ CGROUP_CLEANUP_SECONDS = 10
 CLEANUP_SECONDS = CGROUP_CLEANUP_SECONDS + 1
 DELIVERY_SECONDS = 1
 MIN_RUN_SECONDS = 1
-GAP = b"\n[... output shortened ...]\n"
+GAP = "\n[... output shortened, {} bytes omitted ...]\n"
 PYTHON = ("/usr/bin/python3", "-I", "-B")
 
 
@@ -35,11 +35,13 @@ def _preview(raw: bytes, limit: int) -> tuple[str, bool]:
     normalized = _normalize(raw)
     if len(normalized) <= limit:
         return normalized.decode("utf-8"), False
-    first = (limit - len(GAP)) // 2
-    last = limit - len(GAP) - first
+    # The omitted count never has more digits than the full size.
+    room = limit - len(GAP.format(len(normalized)))
+    first = room // 2
     head = normalized[:first].decode("utf-8", errors="ignore")
-    tail = normalized[-last:].decode("utf-8", errors="ignore")
-    return head + GAP.decode("ascii") + tail, True
+    tail = normalized[first - room:].decode("utf-8", errors="ignore")
+    omitted = len(normalized) - len((head + tail).encode("utf-8"))
+    return head + GAP.format(omitted) + tail, True
 
 
 def result_for(streams: tuple[bytes, bytes], code: int | None,

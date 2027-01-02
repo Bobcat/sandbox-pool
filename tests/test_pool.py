@@ -3,6 +3,7 @@ from collections import deque
 import contextlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -112,8 +113,10 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(result["stdout"].endswith("\nALL_OK\n"))
         self.assertTrue(result["stderr"].startswith("warning\n"))
         self.assertTrue(result["stderr"].endswith("Error: failed\n"))
-        for stream in ("stdout", "stderr"):
-            self.assertEqual(result[stream].count(execution.GAP.decode()), 1)
+        for stream, size in (("stdout", 70_020), ("stderr", 8_014)):
+            head, omitted, tail = re.split(r"\n\[\.\.\. output shortened, (\d+) bytes omitted \.\.\.\]\n",
+                                           result[stream])
+            self.assertEqual(len((head + tail).encode("utf-8")) + int(omitted), size)
         self.assertTrue(result["stdout_truncated"])
         self.assertTrue(result["stderr_truncated"])
         self.assertEqual(result["stop_reason"], "output_limit")
