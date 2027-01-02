@@ -47,9 +47,10 @@ class RuntimeTests(TestCase):
             self.assertIn("size=256k", mounts["/tmp"]["options"])
             for name in libs | bash_only | {python_only_lib, extension}:
                 self.assertTrue((root / name).is_file())
-            alias = root / "usr/bin/python3"
-            self.assertFalse(alias.is_symlink())
-            self.assertTrue(alias.samefile(root / interpreter))
+            for name in ("python", "python3"):
+                alias = root / "usr/bin" / name
+                self.assertFalse(alias.is_symlink())
+                self.assertTrue(alias.samefile(root / interpreter))
             compile((root / "entrypoint.py").read_text(), "entrypoint.py", "exec")
 
     def test_nested_worker_rechecks_program_seals_before_gvisor(self):

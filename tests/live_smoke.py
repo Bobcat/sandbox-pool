@@ -10,6 +10,7 @@ import time
 import uuid
 
 from sandbox_pool import execution, files, ipc, storage
+from sandbox_pool.sandbox.bundle import BASH_IMAGE_HASHES
 
 
 SOCKET = Path("/run/sandbox-pool/pool.sock")
@@ -48,7 +49,20 @@ sleep 0
 printf '["blue","amber"]\n' | jq -e '.[] | select(test("^a")) == "amber"'
 rm "$dir/rows.txt"
 rmdir "$dir" batch/nested batch
+test "$(printf abc | md5sum)" = '900150983cd24fb0d6963f7d28e17f72  -'
+test "$(printf abc | sha256sum | cut -c1-16)" = ba7816bf8f01cfea
+test "$(printf abc | od -An -tx1)" = ' 61 62 63'
+test "$(printf 'a\nb\n' | nl -w1 -s: | tac | head -n 1)" = 2:b
+chmod 600 moved
+test "$(stat -c %a moved)" = 600
+test "$(id -u)" = 65534
+test "$(seq 3 | shuf | sort -n | tr '\n' ' ')" = '1 2 3 '
 """
+# env skips the Bash builtins. A missing library stops a program before it prints its version.
+START_PROGRAMS = "\n".join((
+    "for name in " + " ".join(Path(name).name for name in BASH_IMAGE_HASHES if name.startswith("usr/bin/")) + "; do",
+    """  text=$(env "$name" --version 2>&1) || test "$name" = false || echo "$name: $text"
+done"""))
 
 
 @asynccontextmanager
@@ -207,6 +221,7 @@ test "$(head -c 6 /input/chat.json)" = upload
     libraries = await call(snapshot=file_record("input/read.pdf", text_pdf()), program="""
 set -eu
 test "$(command -v python3)" = /usr/bin/python3
+test "$(python -c 'import numpy, sys; print(sys.executable)')" = /usr/bin/python
 python3 <<'PY'
 import os, sys
 assert sys.version_info[:2] == (3, 12) and sys.dont_write_bytecode
@@ -239,6 +254,9 @@ PY
     utilities = await call(program=BASH_UTILITIES)
     require((utilities.get("exit_code"), utilities.get("stdout"), utilities.get("stderr")) == (0, "true\n", ""),
             f"Bash utilities, exit={utilities.get('exit_code')}, stderr={utilities.get('stderr', '')[:240]!r}")
+    started = await call(program=START_PROGRAMS)
+    require((started.get("exit_code"), started.get("stdout"), started.get("stderr")) == (0, "", ""),
+            f"start of every program, stdout={started.get('stdout', '')[:240]!r}")
     scratch = await call(program="printf scratch > /tmp/marker")
     require(scratch.get("exit_code") == 0, "writable guest scratch")
     fresh = await call(program="test ! -e /tmp/marker")
